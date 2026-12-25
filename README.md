@@ -30,6 +30,9 @@ Four constructors control which DTLS version is used:
   incoming ClientHello determines the version (based on the
   `supported_versions` extension)
 
+[`PskClient`][psk_client] is a DTLS 1.2 client with only pre-shared keys, for devices with little
+flash: a program that uses it instead of `Dtls` leaves out the servers and DTLS 1.3.
+
 ## Cryptography surface
 - **Cipher suites (TLS 1.2 over DTLS)**
   - `ECDHE_ECDSA_AES256_GCM_SHA384`
@@ -238,6 +241,7 @@ Rust 1.89.0
 - Renegotiation is not implemented (WebRTC does full restart).
 
 [new_12]: https://docs.rs/dimpl/latest/dimpl/struct.Dtls.html#method.new_12
+[psk_client]: https://docs.rs/dimpl/latest/dimpl/struct.PskClient.html
 [new_12_psk]: https://docs.rs/dimpl/latest/dimpl/struct.Dtls.html#method.new_12_psk
 [new_13]: https://docs.rs/dimpl/latest/dimpl/struct.Dtls.html#method.new_13
 [new_auto]: https://docs.rs/dimpl/latest/dimpl/struct.Dtls.html#method.new_auto

@@ -1,0 +1,97 @@
+use core::fmt;
+
+use crate::dtls12::Client;
+use crate::{Arc, Config, Error, Instant, Output};
+
+/// Sans-IO DTLS 1.2 client that only uses pre-shared keys.
+///
+/// It does what [`Dtls::new_12_psk`](crate::Dtls::new_12_psk) does after
+/// `set_active(true)`, and is driven the same way. A [`Dtls`](crate::Dtls)
+/// can become any role and version, so a program with one contains all of
+/// them. A program with only this type leaves out the servers and DTLS 1.3,
+/// which matters to a device with little flash. A
+/// [`CryptoProvider`](crate::crypto::CryptoProvider) with only the needed
+/// algorithms leaves out more.
+///
+/// [`ConfigBuilder::max_queue_rx_bytes`](crate::ConfigBuilder::max_queue_rx_bytes)
+/// limits the memory that forged packets can take.
+pub struct PskClient {
+    client: Client,
+}
+
+impl PskClient {
+    /// Create a new client. The handshake starts with the first
+    /// [`handle_timeout`](Self::handle_timeout).
+    ///
+    /// Panics if `config` has no PSK identity, which
+    /// [`ConfigBuilder::with_psk_client`](crate::ConfigBuilder::with_psk_client)
+    /// sets.
+    pub fn new(config: Arc<Config>, now: impl Into<Instant>) -> Self {
+        assert!(
+            config.psk_identity().is_some(),
+            "PskClient::new requires a PSK client configuration; \
+             set one via ConfigBuilder::with_psk_client"
+        );
+        PskClient {
+            client: Client::new_psk(config, now.into()),
+        }
+    }
+
+    /// Process an incoming DTLS datagram.
+    ///
+    /// See [`Dtls::handle_packet`](crate::Dtls::handle_packet).
+    pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
+        self.client.handle_packet(packet)
+    }
+
+    /// Poll for pending output. Continue until [`Output::Timeout`].
+    ///
+    /// See [`Dtls::poll_output`](crate::Dtls::poll_output).
+    pub fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Output<'a> {
+        self.client.poll_output(buf)
+    }
+
+    /// Handle time-based events such as retransmission timers.
+    ///
+    /// See [`Dtls::handle_timeout`](crate::Dtls::handle_timeout).
+    pub fn handle_timeout(&mut self, now: impl Into<Instant>) -> Result<(), Error> {
+        self.client.handle_timeout(now.into())
+    }
+
+    /// Send application data, after the handshake if that is not done yet.
+    ///
+    /// Returns the number of bytes accepted, which is all of them. See
+    /// [`Dtls::send_application_data`](crate::Dtls::send_application_data).
+    pub fn send_application_data(&mut self, data: &[u8]) -> Result<usize, Error> {
+        self.client.send_application_data(data).map(|()| data.len())
+    }
+
+    /// Initiate graceful shutdown by sending a `close_notify` alert.
+    ///
+    /// See [`Dtls::close`](crate::Dtls::close).
+    pub fn close(&mut self) -> Result<(), Error> {
+        self.client.close()
+    }
+
+    /// Whether the connection has ended with output still left to poll.
+    ///
+    /// See [`Dtls::is_closing`](crate::Dtls::is_closing).
+    pub fn is_closing(&self) -> bool {
+        self.client.is_closing()
+    }
+
+    /// Whether the connection has ended and nothing is left to poll.
+    ///
+    /// See [`Dtls::is_closed`](crate::Dtls::is_closed).
+    pub fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+}
+
+impl fmt::Debug for PskClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PskClient")
+            .field("state", &self.client.state_name())
+            .finish()
+    }
+}

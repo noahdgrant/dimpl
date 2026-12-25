@@ -33,7 +33,7 @@ use crate::dtls12::message::{DigitallySigned, Dtls12CipherSuite};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
 use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
 use crate::timer::HandshakeTimers;
-use crate::{Config, DtlsCertificate, Error, InternalError, KeyingMaterial, Output};
+use crate::{Arc, Config, DtlsCertificate, Error, InternalError, KeyingMaterial, Output};
 
 /// DTLS client
 pub struct Client {
@@ -97,6 +97,12 @@ pub(crate) enum LocalEvent {
 }
 
 impl Client {
+    /// Create a new PSK-only DTLS client (no certificate).
+    pub fn new_psk(config: Arc<Config>, now: Instant) -> Client {
+        let engine = Engine::new(config, AuthMode::Psk);
+        Self::new_with_engine(engine, now)
+    }
+
     pub(crate) fn new_with_engine(mut engine: Engine, now: Instant) -> Client {
         engine.set_client(true);
         let extension_data = engine.pop_buffer();
@@ -133,7 +139,7 @@ impl Client {
     /// clears the transcript anyway, so the injected bytes are harmless.
     pub(crate) fn new_from_hybrid(
         hybrid: HybridClientHello,
-        config: crate::sync::Arc<Config>,
+        config: Arc<Config>,
         certificate: DtlsCertificate,
         now: Instant,
         timers: HandshakeTimers,
