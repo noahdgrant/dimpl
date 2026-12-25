@@ -258,8 +258,12 @@ impl CryptoProvider {
     }
 
     /// Validate that DTLS 1.3 cipher suites and HKDF provider are configured.
+    ///
+    /// A provider with a PSK suite may have none: PSK is DTLS 1.2 only, so a small device can
+    /// leave out what only DTLS 1.3 needs.
     fn validate_dtls13_cipher_suites(&self) -> Result<(), Error> {
-        if self.dtls13_cipher_suites.is_empty() {
+        let has_psk = self.supported_cipher_suites().any(|cs| cs.suite().is_psk());
+        if self.dtls13_cipher_suites.is_empty() && !has_psk {
             return Err(provider_error(
                 CryptoProviderValidationError::NoDtls13CipherSuites,
             ));
@@ -773,6 +777,25 @@ mod tests_rust_crypto {
         let provider = rust_crypto::default_provider();
         let count = provider.supported_kx_groups().count();
         assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn only_a_provider_with_psk_may_leave_out_dtls13() {
+        let mut provider = rust_crypto::default_provider();
+        provider.dtls13_cipher_suites = &[];
+        assert!(provider.validate().is_ok());
+
+        let certificates = provider
+            .supported_cipher_suites()
+            .filter(|cs| !cs.suite().is_psk())
+            .collect::<Vec<_>>();
+        provider.cipher_suites = Vec::leak(certificates);
+        assert_eq!(
+            provider.validate(),
+            Err(provider_error(
+                CryptoProviderValidationError::NoDtls13CipherSuites
+            ))
+        );
     }
 
     #[test]

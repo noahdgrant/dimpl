@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Accept a crypto provider without DTLS 1.3 cipher suites if it has a PSK suite
   * Remove unused signature feature
   * Support no_std with alloc; new default `std` feature, so `default-features = false` is no_std (breaking) #216
   * Use a dimpl-owned `Instant`; `Output::Timeout` yields it, `.into()` for `std::time::Instant` (breaking) #216
