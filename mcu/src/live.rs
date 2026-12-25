@@ -109,7 +109,7 @@ pub fn run(usage: &mut Usage) {
     usage.report("LwM2M client made");
 
     #[cfg(feature = "dtls")]
-    let mut session = crate::session::Session::new(true);
+    let mut session = crate::session::Session::client();
     #[cfg(feature = "dtls")]
     usage.report("DTLS session made");
     #[cfg(feature = "dtls")]

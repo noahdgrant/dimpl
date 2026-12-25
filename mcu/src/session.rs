@@ -3,7 +3,9 @@
 use alloc::{boxed::Box, vec::Vec};
 use core::time::Duration;
 
-use dimpl::{Arc, Config, Dtls, Instant, Output, PskResolver};
+#[cfg(not(feature = "lwm2m"))]
+use dimpl::Dtls;
+use dimpl::{Arc, Config, ConfigBuilder, Error, Instant, Output, PskClient, PskResolver};
 
 use crate::memory::now;
 
@@ -25,8 +27,44 @@ pub struct Happened {
     pub connected: bool,
 }
 
+/// What each end needs of `dimpl`. Only with both ends on the chip is there a server in the program.
+enum End {
+    Client(PskClient),
+    #[cfg(not(feature = "lwm2m"))]
+    Server(Dtls),
+}
+
+/// Calls the same method of either end.
+macro_rules! either {
+    ($end:expr, $dtls:ident => $call:expr) => {
+        match $end {
+            End::Client($dtls) => $call,
+            #[cfg(not(feature = "lwm2m"))]
+            End::Server($dtls) => $call,
+        }
+    };
+}
+
+impl End {
+    fn handle_packet(&mut self, datagram: &[u8]) -> Result<(), Error> {
+        either!(self, dtls => dtls.handle_packet(datagram))
+    }
+
+    fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
+        either!(self, dtls => dtls.handle_timeout(now))
+    }
+
+    fn send_application_data(&mut self, data: &[u8]) -> Result<usize, Error> {
+        either!(self, dtls => dtls.send_application_data(data))
+    }
+
+    fn poll_output<'a>(&mut self, buffer: &'a mut [u8]) -> Output<'a> {
+        either!(self, dtls => dtls.poll_output(buffer))
+    }
+}
+
 pub struct Session {
-    dtls: Box<Dtls>,
+    dtls: Box<End>,
     timeout: Instant,
 }
 
@@ -34,28 +72,38 @@ fn time() -> Instant {
     Instant::from_micros(now())
 }
 
+fn config() -> ConfigBuilder {
+    #[cfg(feature = "psk-only")]
+    let provider = crate::crypto::provider();
+    #[cfg(not(feature = "psk-only"))]
+    let provider = dimpl::crypto::rust_crypto::default_provider();
+    Config::builder()
+        .with_crypto_provider(provider)
+        .dtls12_cipher_suites(&[dimpl::crypto::Dtls12CipherSuite::PSK_AES128_CCM_8])
+        .handshake_timeout(Duration::from_secs(60))
+        .flight_retries(5)
+        .max_queue_rx(5)
+        .max_queue_rx_bytes(4 * 1024)
+        .max_queue_tx(5)
+        .srtp_profiles(&[])
+}
+
 impl Session {
-    pub fn new(client: bool) -> Self {
-        #[cfg(feature = "psk-only")]
-        let provider = crate::crypto::provider();
-        #[cfg(not(feature = "psk-only"))]
-        let provider = dimpl::crypto::rust_crypto::default_provider();
-        let config = Config::builder()
-            .with_crypto_provider(provider)
-            .dtls12_cipher_suites(&[dimpl::crypto::Dtls12CipherSuite::PSK_AES128_CCM_8])
-            .handshake_timeout(Duration::from_secs(60))
-            .flight_retries(5)
-            .max_queue_rx(5)
-            .max_queue_tx(5)
-            .srtp_profiles(&[]);
-        let config = if client {
-            config.with_psk_client(IDENTITY.to_vec(), Arc::new(Key))
-        } else {
-            config.with_psk_server(None, Arc::new(Key))
-        };
+    pub fn client() -> Self {
+        let config = config().with_psk_client(IDENTITY.to_vec(), Arc::new(Key));
         let config = config.build().expect("a valid configuration");
-        let mut dtls = Box::new(Dtls::new_12_psk(Arc::new(config), time()));
-        dtls.set_active(client);
+        Self::start(End::Client(PskClient::new(Arc::new(config), time())))
+    }
+
+    #[cfg(not(feature = "lwm2m"))]
+    pub fn server() -> Self {
+        let config = config().with_psk_server(None, Arc::new(Key));
+        let config = config.build().expect("a valid configuration");
+        Self::start(End::Server(Dtls::new_12_psk(Arc::new(config), time())))
+    }
+
+    fn start(end: End) -> Self {
+        let mut dtls = Box::new(end);
         dtls.handle_timeout(time()).expect("it starts");
         let timeout = time();
         Self { dtls, timeout }

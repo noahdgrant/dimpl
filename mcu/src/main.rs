@@ -63,9 +63,7 @@ fn main() -> ! {
     #[cfg(all(feature = "dtls", not(feature = "lwm2m")))]
     loopback::run(&mut usage);
     #[cfg(feature = "forged")]
-    for messages in [1, 8] {
-        loopback::forged(&mut usage, messages);
-    }
+    loopback::forged(&mut usage);
     say!("done");
     stop(true)
 }

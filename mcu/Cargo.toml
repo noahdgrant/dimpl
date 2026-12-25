@@ -18,7 +18,7 @@ nrf52833 = ["dep:rtt-target"]
 all-crypto = ["dtls", "dimpl/rust-crypto"]
 psk-only = ["dtls", "dep:aes", "dep:ccm", "dep:hmac", "dep:sha2"]
 dtls = ["dep:dimpl"]
-# Also what forged datagrams make the client keep. Set HEAP_KIB=1024.
+# Also what forged datagrams make the client keep.
 forged = []
 # The LwM2M client, with a server on the computer behind QEMU's serial port (bridge.py). Without
 # it, both ends of the session are on the chip.
