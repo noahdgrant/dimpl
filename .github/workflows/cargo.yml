@@ -4,7 +4,8 @@ permissions:
 
 on:
   push:
-    branches: ["main"]
+    # The branches of this fork, where nobody opens a pull request.
+    branches: ["main", "lwm2m", "psk-client"]
   pull_request:
 
 concurrency:
