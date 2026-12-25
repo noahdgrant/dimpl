@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Add the cipher suite `ECDHE_ECDSA_AES128_CCM_8` for DTLS 1.2
   * New `PskClient`, only a DTLS 1.2 client with pre-shared keys, for small programs
   * Auto server keeps the last packets for a fallback to DTLS 1.2, and no longer ends when there are too many
   * Drop a DTLS 1.2 ChangeCipherSpec that is not the single byte 1

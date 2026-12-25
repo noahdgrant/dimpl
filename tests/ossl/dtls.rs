@@ -14,8 +14,11 @@ use super::{CryptoError, DATAGRAM_MTU, DATAGRAM_MTU_WARN, DtlsEvent};
 
 // We restrict cipher suites to those that include ephemeral Diffie-Hellman or
 // ephemeral Elliptic Curve Diffie-Hellman and modern AEAD ciphers.
-const DTLS_CIPHERS: &str =
-    "ECDHE+CHACHA20:DHE+CHACHA20:ECDHE+AESGCM:DHE+AESGCM:ECDHE+AES256:DHE+AES256";
+//
+// OpenSSL 3 only has CCM_8 (an 8-byte tag) at security level 0. It comes last, so that
+// OpenSSL does not choose it when there is another.
+const DTLS_CIPHERS: &str = "ECDHE+CHACHA20:DHE+CHACHA20:ECDHE+AESGCM:DHE+AESGCM:\
+     ECDHE+AES256:DHE+AES256:ECDHE-ECDSA-AES128-CCM8:@SECLEVEL=0";
 
 pub struct OsslDtlsImpl {
     /// Certificate for the DTLS session; `None` for PSK sessions.

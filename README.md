@@ -38,6 +38,7 @@ flash: a program that uses it instead of `Dtls` leaves out the servers and DTLS 
   - `ECDHE_ECDSA_AES256_GCM_SHA384`
   - `ECDHE_ECDSA_AES128_GCM_SHA256`
   - `ECDHE_ECDSA_CHACHA20_POLY1305_SHA256`
+  - `ECDHE_ECDSA_AES128_CCM_8`
 - **PSK cipher suites (TLS 1.2 over DTLS)**
   - `PSK_AES128_CCM_8`
   - `ECDHE_PSK_CHACHA20_POLY1305_SHA256`
@@ -45,7 +46,7 @@ flash: a program that uses it instead of `Dtls` leaves out the servers and DTLS 
   - `TLS_AES_128_GCM_SHA256`
   - `TLS_AES_256_GCM_SHA384`
   - `TLS_CHACHA20_POLY1305_SHA256`
-- **AEAD**: AES‑GCM 128/256, ChaCha20‑Poly1305 (no CBC/EtM modes).
+- **AEAD**: AES‑GCM 128/256, ChaCha20‑Poly1305, AES‑128‑CCM‑8 (no CBC/EtM modes).
 - **Key exchange**: ECDHE (P‑256/P‑384), X25519
 - **Post-quantum key exchange**: Both built-in providers support X25519MLKEM768 for DTLS 1.3.
   Explicit DTLS 1.3 clients send their preferred share immediately, fragmenting the ClientHello as needed.

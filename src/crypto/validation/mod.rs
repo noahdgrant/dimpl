@@ -717,9 +717,9 @@ mod tests_aws_lc_rs {
     fn test_default_provider_has_cipher_suites() {
         let provider = aws_lc_rs::default_provider();
         let count = provider.supported_cipher_suites().count();
-        // ECDHE: AES-128, AES-256, ChaCha20
+        // ECDHE: AES-128, AES-256, ChaCha20, CCM-8
         // PSK: CCM-8, ECDHE_PSK: ChaCha20
-        assert_eq!(count, 5);
+        assert_eq!(count, 6);
     }
 
     #[test]
@@ -743,10 +743,11 @@ mod tests_aws_lc_rs {
             .map(|cs| cs.suite())
             .collect();
 
-        assert_eq!(ecdsa_suites.len(), 3);
+        assert_eq!(ecdsa_suites.len(), 4);
         assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256));
         assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384));
         assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256));
+        assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8));
     }
 }
 
@@ -767,9 +768,9 @@ mod tests_rust_crypto {
     fn test_default_provider_has_cipher_suites() {
         let provider = rust_crypto::default_provider();
         let count = provider.supported_cipher_suites().count();
-        // ECDHE: AES-128, AES-256, ChaCha20
+        // ECDHE: AES-128, AES-256, ChaCha20, CCM-8
         // PSK: CCM-8, ECDHE_PSK: ChaCha20
-        assert_eq!(count, 5);
+        assert_eq!(count, 6);
     }
 
     #[test]
@@ -812,9 +813,10 @@ mod tests_rust_crypto {
             .map(|cs| cs.suite())
             .collect();
 
-        assert_eq!(ecdsa_suites.len(), 3);
+        assert_eq!(ecdsa_suites.len(), 4);
         assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256));
         assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384));
         assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256));
+        assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8));
     }
 }

@@ -91,7 +91,7 @@ fn dtls12_min_protected_fragment_len(suite: Dtls12CipherSuite) -> usize {
         | Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256 => 24,
         Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256
         | Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256 => 16,
-        Dtls12CipherSuite::PSK_AES128_CCM_8 => 16,
+        Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8 | Dtls12CipherSuite::PSK_AES128_CCM_8 => 16,
         _ => panic!("unknown cipher suite"),
     }
 }
@@ -304,6 +304,7 @@ fn dtls12_short_encrypted_records_do_not_panic() {
     for suite in [
         Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
         Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256,
+        Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8,
     ] {
         let client_cert = generate_self_signed_certificate().expect("gen client cert");
         let server_cert = generate_self_signed_certificate().expect("gen server cert");
