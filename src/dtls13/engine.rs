@@ -1296,6 +1296,8 @@ impl Engine {
         };
 
         // Write TLS 1.3 transcript: msg_type(1) + length(3) + body (no DTLS framing)
+        // A peer may have made the transcript large, so do not let it double.
+        self.transcript.reserve_exact(4 + body_buffer.len());
         self.transcript.push(msg_type.as_u8());
         self.transcript
             .extend_from_slice(&handshake_header.length.to_be_bytes()[1..]);
@@ -2906,6 +2908,87 @@ mod tests {
         let mut incoming = incoming.expect("parse").expect("record");
         engine.peer_encryption_enabled = true;
         assert!(engine.make_room(2, &mut incoming));
+    }
+
+    /// An engine whose next buffers are large, as a large datagram leaves them.
+    fn engine_with_large_free_buffers() -> Engine {
+        let cert = generate_self_signed_certificate().expect("gen cert");
+        let mut engine = Engine::new(Arc::new(Config::default()), cert);
+        let mut buffers: Vec<Buf> = (0..4).map(|_| engine.pop_buffer()).collect();
+        for mut buffer in buffers.drain(..) {
+            buffer.extend_from_slice(&[0; 5000]);
+            engine.push_buffer(buffer);
+        }
+        engine
+    }
+
+    #[test]
+    fn queued_fragment_does_not_keep_a_large_buffer() {
+        let mut engine = engine_with_large_free_buffers();
+        engine
+            .parse_packet(&plaintext_handshake(1))
+            .expect("queue fragment");
+        assert_eq!(engine.queue_rx.len(), 1);
+        assert!(engine.queue_rx.memory_of_first(1) < 500);
+    }
+
+    #[test]
+    fn saved_flight_does_not_keep_large_buffers() {
+        let mut engine = engine_with_large_free_buffers();
+        engine
+            .create_plaintext_record(ContentType::Handshake, true, |body| body.push(7))
+            .expect("save a record");
+        assert_eq!(engine.flight_saved_records.len(), 1);
+        assert!(engine.flight_saved_records[0].fragment.memory() < 500);
+    }
+
+    #[test]
+    fn own_message_does_not_double_a_large_transcript() {
+        let cert = generate_self_signed_certificate().expect("gen cert");
+        let mut engine = Engine::new(Arc::new(Config::default()), cert);
+        engine.transcript.reserve_exact(10_000);
+        engine.transcript.extend_from_slice(&[0; 10_000]);
+        engine
+            .create_handshake(MessageType::ClientHello, |body, _| {
+                body.extend_from_slice(&[7; 100]);
+                Ok(())
+            })
+            .expect("create message");
+        assert_eq!(engine.transcript.len(), 10_104);
+        assert!(engine.transcript.memory() < 10_500);
+    }
+
+    #[test]
+    fn replacing_a_fragment_keeps_the_limit_in_bytes() {
+        let config = Config::builder()
+            .max_queue_rx_bytes(2048)
+            .build()
+            .expect("valid config");
+        let cert = generate_self_signed_certificate().expect("gen cert");
+        let mut engine = Engine::new(Arc::new(config), cert);
+        // Looks corrupted, as it is not of the length of its message.
+        let mut corrupted = plaintext_handshake(1);
+        corrupted[16] = 9;
+        // The same place in the handshake, but whole.
+        let whole = |body: u16| {
+            let mut packet = plaintext_handshake(1);
+            packet[11..13].copy_from_slice(&(12 + body).to_be_bytes());
+            packet[15..17].copy_from_slice(&body.to_be_bytes());
+            packet[23..25].copy_from_slice(&body.to_be_bytes());
+            packet.resize(25 + body as usize, 0);
+            packet
+        };
+        let queued_length = |engine: &Engine| {
+            let first = engine.queue_rx[0].first().first_handshake();
+            first.expect("queued fragment").header.fragment_length
+        };
+
+        engine.parse_packet(&corrupted).expect("queue fragment");
+        engine.parse_packet(&whole(3000)).expect("drop fragment");
+        assert_eq!(queued_length(&engine), 0);
+        engine.parse_packet(&whole(1000)).expect("replace fragment");
+        assert_eq!(queued_length(&engine), 1000);
+        assert!(engine.queue_rx.memory_of_first(1) <= 2048);
     }
 
     #[test]

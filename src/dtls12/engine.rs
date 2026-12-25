@@ -997,6 +997,8 @@ impl Engine {
             // Serialize with body_buffer as source
             handshake.serialize(&body_buffer, &mut buffer_full);
         }
+        // A peer may have made the transcript large, so do not let it double.
+        self.transcript.reserve_exact(buffer_full.len());
         self.transcript.extend_from_slice(&buffer_full);
         self.buffers_free.push(buffer_full);
 

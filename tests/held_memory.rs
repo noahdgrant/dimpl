@@ -221,30 +221,53 @@ const SHAPES: [Shape; 15] = [
     }),
 ];
 
-/// The most that the endpoint held more than at first, as it took the datagrams.
-fn most_held(dtls: &mut Dtls, datagrams: impl Iterator<Item = Vec<u8>>) -> usize {
+/// What an endpoint held more than at first: the most between datagrams, and
+/// the most at any time. The datagrams themselves do not count.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    kept: usize,
+    peak: usize,
+}
+
+impl Held {
+    /// In quarters of the limit, without what does not grow with it.
+    fn assert_within(self, quarters: (usize, usize), limit: usize, what: &str) {
+        // For the queues themselves, and what is known of a few records.
+        let rest = 1024;
+        if std::env::var_os("SHOW_HELD").is_some() {
+            println!("{what}: {self:?} with a limit of {limit}");
+        }
+        assert!(
+            self.kept <= quarters.0 * limit / 4 + rest
+                && self.peak <= quarters.1 * limit / 4 + rest,
+            "{self:?} with a limit of {limit}: {what}"
+        );
+    }
+}
+
+fn most_held(dtls: &mut Dtls, datagrams: impl Iterator<Item = Vec<u8>>) -> Held {
     let first = HELD.get();
-    let mut most = 0;
+    let mut most = Held { kept: 0, peak: 0 };
     for datagram in datagrams {
-        // The auto server gives up at some time, which the caller sees.
+        let size = datagram.capacity() as isize;
+        PEAK.set(HELD.get());
+        // The endpoint may give up at some time.
         let _ = dtls.handle_packet(&datagram);
         drain(dtls);
+        most.peak = most.peak.max((PEAK.get() - first - size).max(0) as usize);
         drop(datagram);
-        most = most.max(HELD.get() - first);
+        most.kept = most.kept.max((HELD.get() - first).max(0) as usize);
     }
-    most as usize
+    most
 }
 
 /// The queue has the limit, and so have the buffers that wait to be used
 /// again. The auto server also keeps the datagrams for a DTLS 1.2 server.
-fn bound(endpoint: Endpoint, limit: usize) -> usize {
-    let parts = match endpoint {
-        Endpoint::AutoServer => 3,
-        _ => 2,
-    };
-    // For the queues themselves.
-    let queues = 1024;
-    parts * limit + queues
+fn quarters(endpoint: Endpoint) -> (usize, usize) {
+    match endpoint {
+        Endpoint::AutoServer => (12, 16),
+        _ => (8, 12),
+    }
 }
 
 #[test]
@@ -254,10 +277,8 @@ fn forged_datagrams_hold_no_more_than_the_limit() {
             let config = Config::builder().max_queue_rx_bytes(SMALL_LIMIT);
             let mut dtls = waiting(endpoint, config);
             let most = most_held(&mut dtls, (0..300).map(datagram));
-            assert!(
-                most <= bound(endpoint, SMALL_LIMIT),
-                "{endpoint:?} holds {most} bytes for: {shape}"
-            );
+            let what = format!("{endpoint:?}, {shape}");
+            most.assert_within(quarters(endpoint), SMALL_LIMIT, &what);
         }
     }
 }
@@ -269,10 +290,8 @@ fn forged_datagrams_of_all_shapes_together_hold_no_more_than_the_limit() {
         let mut dtls = waiting(endpoint, config);
         let datagrams = (0..3000).map(|i| SHAPES[(i * 7 % 15) as usize].1(i));
         let most = most_held(&mut dtls, datagrams);
-        assert!(
-            most <= bound(endpoint, SMALL_LIMIT),
-            "{endpoint:?} holds {most} bytes"
-        );
+        let what = format!("{endpoint:?}, all shapes");
+        most.assert_within(quarters(endpoint), SMALL_LIMIT, &what);
     }
 }
 
@@ -282,10 +301,8 @@ fn the_default_limit_holds_for_the_largest_datagrams() {
     for endpoint in ENDPOINTS {
         let mut dtls = waiting(endpoint, Config::builder());
         let most = most_held(&mut dtls, (0..100).map(|i| pieces(i, 4, 1, 16_000)));
-        assert!(
-            most <= bound(endpoint, limit),
-            "{endpoint:?} holds {most} bytes"
-        );
+        let what = format!("{endpoint:?}, largest datagrams");
+        most.assert_within(quarters(endpoint), limit, &what);
     }
 }
 
@@ -307,72 +324,115 @@ fn one_forged_datagram_holds_little_more_than_its_size() {
             let queues = 256;
             let bound = copies * datagram.len() + known + queues;
             let most = most_held(&mut dtls, [datagram].into_iter());
-            assert!(most <= bound, "{endpoint:?} holds {most}, not {bound}");
+            assert!(
+                most.kept <= bound,
+                "{endpoint:?} holds {most:?}, not {bound}"
+            );
         }
     }
 }
 
-/// A server that nobody has authenticated can also send whole messages. They
-/// are put together, and kept for the hash of the handshake.
+/// A whole message in a record of its own.
+fn whole(kind: u8, seq: u16, body: &[u8]) -> Vec<u8> {
+    let whole = message(kind, body.len() as u32, seq, 0, body);
+    record(HANDSHAKE, 0, 1_000_000 + u32::from(seq), &whole)
+}
+
+/// A vector with its length before it, in `size` bytes.
+fn vector(size: usize, body: &[u8]) -> Vec<u8> {
+    let length = (body.len() as u32).to_be_bytes();
+    [&length[4 - size..], body].concat()
+}
+
+/// The end of a hello: extended master secret, and one that nobody knows.
+fn extensions(unknown: usize) -> Vec<u8> {
+    let unknown = vector(2, &vec![0; unknown]);
+    vector(2, &[&[0, 23, 0, 0, 0xff, 0x77], &unknown[..]].concat())
+}
+
+fn server_hello(suite: [u8; 2], unknown: usize) -> Vec<u8> {
+    let mut out = vec![0xfe, 0xfd];
+    out.extend([2; 32]);
+    out.push(0);
+    out.extend(suite);
+    out.push(0);
+    out.extend(extensions(unknown));
+    out
+}
+
+/// A peer that nobody has authenticated can also send whole messages. They are
+/// put together, and kept for the hash of the handshake.
+///
+/// Here each nearly fills the limit. Before and after each, pieces of later
+/// messages fill what is left in the queue, and the buffers to be used again.
+fn forged_flight(endpoint: Endpoint, limit: usize) -> Held {
+    let room = limit - 400;
+    let psk_suite = [0xc0, 0xa8];
+    let messages = match endpoint {
+        Endpoint::PskClient12 => vec![
+            (2, server_hello(psk_suite, room - 60)),
+            (12, vector(2, &vec![b'h'; room - 20])),
+            (14, Vec::new()),
+        ],
+        Endpoint::PskServer12WithoutCookie => {
+            let mut client_hello = vec![0xfe, 0xfd];
+            client_hello.extend([1; 32]);
+            client_hello.extend([0, 0]);
+            client_hello.extend(vector(2, &psk_suite));
+            client_hello.extend([1, 0]);
+            client_hello.extend(extensions(room - 60));
+            vec![(1, client_hello), (16, vector(2, &vec![b'i'; room - 20]))]
+        }
+        Endpoint::CertificateClient12 => {
+            let certificate = vector(3, &vec![0x30; room - 20]);
+            vec![
+                (2, server_hello([0xc0, 0x2b], room - 60)),
+                (CERTIFICATE, vector(3, &certificate)),
+            ]
+        }
+        _ => unreachable!("no flight for {endpoint:?}"),
+    };
+
+    let count = messages.len() as u16;
+    let mut later = 0;
+    let mut fill = || {
+        let pieces = (0..12).map(|i| {
+            let offset = 0x00f0_0000 - (later + i);
+            let piece = message(CERTIFICATE, 0x00ff_ffff, count, offset, &vec![0; limit / 3]);
+            record(HANDSHAKE, 0, later + i, &piece)
+        });
+        let pieces: Vec<_> = pieces.collect();
+        later += 12;
+        pieces
+    };
+    let mut datagrams = fill();
+    for (seq, (kind, body)) in messages.iter().enumerate() {
+        datagrams.push(whole(*kind, seq as u16, body));
+        datagrams.extend(fill());
+    }
+
+    let config = Config::builder().max_queue_rx_bytes(limit);
+    let mut dtls = waiting(endpoint, config);
+    // Copies, so that what the endpoint holds is all that changes.
+    let most = most_held(&mut dtls, datagrams.iter().cloned());
+    let state = match endpoint {
+        Endpoint::CertificateClient12 => "AwaitServerKeyExchange",
+        _ => "AwaitChangeCipherSpec",
+    };
+    assert!(format!("{dtls:?}").contains(state), "{dtls:?}");
+    most
+}
+
 #[test]
 fn a_forged_flight_of_large_messages_is_bounded() {
-    let config = Config::builder().max_queue_rx_bytes(SMALL_LIMIT);
-    let mut client = waiting(Endpoint::PskClient12, config);
-
-    let mut hello_verify = vec![0xfe, 0xff, 255];
-    hello_verify.extend_from_slice(&[1; 255]);
-    let mut server_hello = vec![0xfe, 0xfd];
-    server_hello.extend_from_slice(&[2; 32]);
-    server_hello.extend_from_slice(&[0, 0xc0, 0xa8, 0]); // PSK_AES128_CCM_8
-    server_hello.extend_from_slice(&3008u16.to_be_bytes());
-    server_hello.extend_from_slice(&[0, 23, 0, 0]); // extended master secret
-    server_hello.extend_from_slice(&[0xff, 0x77]); // unknown
-    server_hello.extend_from_slice(&3000u16.to_be_bytes());
-    server_hello.extend_from_slice(&[0; 3000]);
-    let mut key_exchange = 3000u16.to_be_bytes().to_vec();
-    key_exchange.extend_from_slice(&[b'h'; 3000]);
-
-    let mut datagrams = Vec::new();
-    let mut seq = 0;
-    for (number, (kind, body)) in [
-        (3, hello_verify),
-        (2, server_hello),
-        (12, key_exchange),
-        (14, Vec::new()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for i in 0..20 {
-            datagrams.push(SHAPES[7].1(i));
-        }
-        let length = body.len() as u32;
-        let mut offset = 0;
-        // An empty message is one empty piece.
-        let last = body.chunks(1000).count().max(1);
-        for piece in body.chunks(1000).chain([&[][..]]).take(last) {
-            let piece_message = message(kind, length, number as u16, offset, piece);
-            datagrams.push(record(HANDSHAKE, 0, 1_000_000 + seq, &piece_message));
-            offset += piece.len() as u32;
-            seq += 1;
+    for (endpoint, quarters) in [
+        (Endpoint::PskClient12, (17, 23)),
+        (Endpoint::PskServer12WithoutCookie, (19, 23)),
+        (Endpoint::CertificateClient12, (20, 23)),
+    ] {
+        for limit in [2048, SMALL_LIMIT, 8192, 60_000] {
+            let what = format!("{endpoint:?}, forged flight");
+            forged_flight(endpoint, limit).assert_within(quarters, limit, &what);
         }
     }
-    // What the test itself holds goes away as the client takes the datagrams.
-    let first = HELD.get();
-    let mut taken = 0;
-    let mut most = 0;
-    for datagram in &datagrams {
-        taken += 1;
-        let _ = client.handle_packet(datagram);
-        drain(&mut client);
-        most = most.max(HELD.get() - first);
-    }
-    assert_eq!(taken, datagrams.len());
-    assert!(format!("{client:?}").contains("AwaitChangeCipherSpec"));
-    // The queue, the free buffers, the message put together, and the hash of
-    // all messages with the two large ones.
-    assert!(
-        most <= 5 * SMALL_LIMIT as isize,
-        "the client holds {most} bytes"
-    );
 }
