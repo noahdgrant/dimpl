@@ -43,3 +43,10 @@ path = "fuzz_targets/fuzz_dtls13_record_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_psk_client"
+path = "fuzz_targets/fuzz_psk_client.rs"
+test = false
+doc = false
+bench = false
