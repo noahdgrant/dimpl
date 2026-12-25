@@ -496,3 +496,56 @@ fn ignores_plaintext_alerts_once_there_are_keys() {
     assert_eq!(client_out.app_data, [b"pong"]);
     assert_eq!(server_out.app_data, [b"ping"]);
 }
+
+/// Forged ChangeCipherSpec records arrive before most of the server's flight,
+/// whose first fragment comes last.
+#[test]
+fn connects_after_forged_change_cipher_specs() {
+    fn small() -> ConfigBuilder {
+        patient().mtu(80).max_queue_rx_bytes(4096)
+    }
+
+    // One with nearly all of the memory, one as it should be, and more than
+    // the queue can hold.
+    for (count, body) in [(1, vec![1; 3500]), (1, vec![1]), (40, vec![1])] {
+        let mut now = Instant::now();
+        let (mut client, mut server) = endpoints(small, now);
+        let (mut client_out, mut server_out) = (Observed::default(), Observed::default());
+        let mut forged = false;
+        for _ in 0..40 {
+            client.handle_timeout(now).expect("client in time");
+            server.handle_timeout(now).expect("server in time");
+            client_out.drain_client(&mut client);
+            for packet in client_out.packets.drain(..) {
+                server.handle_packet(&packet).expect("server takes it");
+            }
+            server_out.drain_server(&mut server);
+            if server_out.packets.len() > 1 {
+                server_out.packets.rotate_left(1);
+            }
+            for packet in server_out.packets.drain(..) {
+                client.handle_packet(&packet).expect("client takes it");
+                const HELLO_VERIFY_REQUEST: u8 = 3;
+                if !forged && packet[13] != HELLO_VERIFY_REQUEST {
+                    forged = true;
+                    for seq in 0..count {
+                        client
+                            .handle_packet(&record(20, 0, seq, &body))
+                            .expect("client drops or keeps it");
+                    }
+                }
+            }
+            client_out.drain_client(&mut client);
+            if client_out.connected {
+                break;
+            }
+            now += Duration::from_secs(3);
+        }
+        assert!(forged);
+        assert!(
+            client_out.connected,
+            "{count} of {} bytes: {client:?}",
+            body.len()
+        );
+    }
+}

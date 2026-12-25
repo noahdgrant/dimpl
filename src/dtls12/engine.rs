@@ -355,10 +355,10 @@ impl Engine {
 
         match search_result {
             Err(index) => {
-                if !self.make_room(index, &mut incoming) {
+                let Some(index) = self.make_room(index, &mut incoming) else {
                     self.recycle_incoming(incoming);
                     return Ok(false);
-                }
+                };
                 // Insert in order of handshake key
                 self.queue_rx.insert(index, incoming);
             }
@@ -371,37 +371,55 @@ impl Engine {
         Ok(is_client_hello)
     }
 
-    /// Whether the queue has room for `incoming` at `index`.
+    /// Whether the queue has room for another `incoming`.
     ///
     /// Until the peer's keys are installed nothing queued is authenticated, so
-    /// the memory of the queue has a limit too, and a full queue may give up
-    /// its last entries for a fragment the handshake reaches sooner. Otherwise
-    /// the caller drops the datagram, like one lost in transit.
-    fn make_room(&mut self, index: usize, incoming: &mut Incoming) -> bool {
-        let max = self.config.max_queue_rx();
-        if self.peer_encryption_enabled {
-            if self.queue_rx.len() < max {
-                return true;
-            }
-        } else {
+    /// the memory of the queue has a limit too.
+    fn has_room(&self, incoming: &Incoming) -> bool {
+        let fits_bytes = self.peer_encryption_enabled || {
+            let queued = self.queue_rx.memory_of_first(self.queue_rx.len());
+            queued + incoming.memory() <= self.config.max_queue_rx_bytes()
+        };
+        self.queue_rx.len() < self.config.max_queue_rx() && fits_bytes
+    }
+
+    /// Make room for the handshake fragment `incoming` at `index`, and return its
+    /// index then. Without room the caller drops it, like one lost in transit.
+    ///
+    /// Until the peer's keys are installed a full queue gives up what the
+    /// handshake reaches later: first records without a fragment, such as a
+    /// ChangeCipherSpec, then the last fragments.
+    fn make_room(&mut self, mut index: usize, incoming: &mut Incoming) -> Option<usize> {
+        if !self.peer_encryption_enabled {
             incoming.shrink_to_fit();
-            let max_bytes = self.config.max_queue_rx_bytes();
-            let room = max_bytes.saturating_sub(incoming.memory());
-            let fits_before_index = index < max
-                && incoming.memory() <= max_bytes
-                && self.queue_rx.memory_of_first(index) <= room;
-            if fits_before_index {
-                while self.queue_rx.len() >= max || self.queue_rx.memory_of_first(max) > room {
-                    // unwrap: is ok because without the entries from index it fits
-                    let last = self.queue_rx.pop_back().unwrap();
-                    self.recycle_incoming(last);
+            let is_fragment = |queued: &&Incoming| queued.first().first_handshake().is_some();
+            let sooner = self.queue_rx.iter().take(index).filter(is_fragment);
+            let (count, bytes) = sooner.fold((0, incoming.memory()), |(count, bytes), queued| {
+                (count + 1, bytes + queued.memory())
+            });
+            let fits_with_sooner =
+                count < self.config.max_queue_rx() && bytes <= self.config.max_queue_rx_bytes();
+
+            while fits_with_sooner && !self.has_room(incoming) {
+                let others = self
+                    .queue_rx
+                    .iter()
+                    .rposition(|queued| !is_fragment(&queued));
+                let given_up = others.unwrap_or(self.queue_rx.len() - 1);
+                if given_up < index {
+                    index -= 1;
                 }
-                return true;
+                // unwrap: is ok because the queue is not empty if it has no room
+                let given_up = self.queue_rx.remove(given_up).unwrap();
+                self.recycle_incoming(given_up);
             }
         }
 
-        debug!("Receive queue full (max {max}): {:?}", self.queue_rx);
-        false
+        if self.has_room(incoming) {
+            return Some(index);
+        }
+        debug!("Receive queue full: {:?}", self.queue_rx);
+        None
     }
 
     fn insert_incoming_non_handshake(&mut self, mut incoming: Incoming) -> Result<(), Error> {
@@ -438,11 +456,14 @@ impl Engine {
 
         match search_result {
             Err(index) => {
-                // Record order alone cannot justify evicting a queued entry, so
-                // ask for room at the end.
-                if self.make_room(self.queue_rx.len(), &mut incoming) {
+                if !self.peer_encryption_enabled {
+                    incoming.shrink_to_fit();
+                }
+                // Record order alone cannot justify evicting a queued entry.
+                if self.has_room(&incoming) {
                     self.queue_rx.insert(index, incoming);
                 } else {
+                    debug!("Receive queue full: {:?}", self.queue_rx);
                     self.recycle_incoming(incoming);
                 }
             }
@@ -1352,6 +1373,16 @@ impl RecordHandler for Engine {
 
         if record.record().content_type == ContentType::ChangeCipherSpec
             && epoch == 0
+            && record.record().fragment(record.buffer()) != [1]
+        {
+            // RFC 5246 section 7.1: the message is a single byte of value 1.
+            trace!("Discarding malformed CCS record");
+            self.push_buffer(record.into_buffer());
+            return Ok(None);
+        }
+
+        if record.record().content_type == ContentType::ChangeCipherSpec
+            && epoch == 0
             && self.peer_encryption_enabled
         {
             // DTLS 1.2 peers may retransmit their last handshake flight after
@@ -1683,7 +1714,90 @@ mod tests {
         let incoming = Incoming::parse_packet(&datagram(6, 4096), &mut engine);
         let mut incoming = incoming.expect("parse").expect("record");
         engine.peer_encryption_enabled = true;
-        assert!(engine.make_room(2, &mut incoming));
+        assert_eq!(engine.make_room(2, &mut incoming), Some(2));
+    }
+
+    fn change_cipher_spec(record_seq: u8) -> [u8; 14] {
+        [20, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, record_seq, 0, 1, 1]
+    }
+
+    #[test]
+    fn full_queue_gives_up_change_cipher_spec_before_fragments() {
+        let config = Config::builder()
+            .max_queue_rx(2)
+            .build()
+            .expect("valid config");
+        let mut engine = Engine::new(Arc::new(config), AuthMode::Psk);
+        let mut fragment = duplicate_handshake(1);
+        fragment[10] = 5; // record sequence
+        engine.parse_packet(&fragment).expect("queue fragment");
+        // Sorts before the fragment by record sequence.
+        engine
+            .parse_packet(&change_cipher_spec(0))
+            .expect("queue record");
+        assert!(engine.queue_rx[0].first().first_handshake().is_none());
+
+        // Needed later than the first fragment, which stays.
+        engine
+            .parse_packet(&duplicate_handshake(2))
+            .expect("queue fragment");
+        let queued: Vec<Option<u16>> = engine
+            .queue_rx
+            .iter()
+            .map(|incoming| incoming.first().first_handshake())
+            .map(|handshake| handshake.map(|handshake| handshake.header.message_seq))
+            .collect();
+        assert_eq!(queued, [Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn malformed_change_cipher_spec_is_not_queued() {
+        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+        for body in [&[][..], &[0], &[2], &[1, 1], &[1; 500]] {
+            let mut record = vec![20, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 7];
+            record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            record.extend_from_slice(body);
+            engine.parse_packet(&record).expect("drop record");
+            assert!(engine.queue_rx.is_empty(), "{body:?}");
+        }
+    }
+
+    /// An engine whose next buffers are large, as a large datagram leaves them.
+    fn engine_with_large_free_buffers() -> Engine {
+        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+        let mut buffers: Vec<Buf> = (0..4).map(|_| engine.pop_buffer()).collect();
+        for mut buffer in buffers.drain(..) {
+            buffer.extend_from_slice(&[0; 5000]);
+            engine.push_buffer(buffer);
+        }
+        engine
+    }
+
+    #[test]
+    fn queued_record_does_not_keep_a_large_buffer() {
+        let mut engine = engine_with_large_free_buffers();
+        engine
+            .parse_packet(&duplicate_handshake(1))
+            .expect("queue fragment");
+        assert_eq!(engine.queue_rx.len(), 1);
+        assert!(engine.queue_rx.memory_of_first(1) < 500);
+
+        let mut engine = engine_with_large_free_buffers();
+        engine
+            .parse_packet(&change_cipher_spec(0))
+            .expect("queue record");
+        assert_eq!(engine.queue_rx.len(), 1);
+        assert!(engine.queue_rx.memory_of_first(1) < 500);
+    }
+
+    #[test]
+    fn saved_flight_does_not_keep_large_buffers() {
+        let mut engine = engine_with_large_free_buffers();
+        engine
+            .create_record(ContentType::Handshake, 0, true, |body| body.push(7))
+            .expect("save a record");
+        assert_eq!(engine.flight_saved_records.len(), 1);
+        assert!(engine.flight_saved_records[0].fragment.memory() < 500);
     }
 
     #[test]
@@ -1718,7 +1832,7 @@ mod tests {
             .expect("packet contains a record");
         engine.peer_encryption_enabled = true;
 
-        assert!(!engine.make_room(0, &mut incoming));
+        assert_eq!(engine.make_room(0, &mut incoming), None);
         assert_eq!(engine.queue_rx.len(), 1);
     }
 
