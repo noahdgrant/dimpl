@@ -142,6 +142,9 @@ impl Handshake {
         handled
             .try_push(first_handshake)
             .map_err(|_| crate::InternalError::too_many_records())?;
+        // The caller has seen that all of the message is there, so its length is
+        // not just a claim.
+        buffer.reserve_exact(first_handshake.header.length as usize);
         buffer.extend_from_slice(first_handshake.body(first_buffer));
 
         let mut assembled_end =
@@ -228,6 +231,7 @@ impl Handshake {
         // Per RFC 9147 Section 5.2, the transcript uses msg_type(1) + length(3)
         // WITHOUT the DTLS-specific message_seq, fragment_offset, fragment_length.
         if let Some(transcript) = transcript {
+            transcript.reserve_exact(4 + buffer.len());
             transcript.push(first_handshake.header.msg_type.as_u8());
             transcript.extend_from_slice(&first_handshake.header.length.to_be_bytes()[1..]);
             transcript.extend_from_slice(&buffer[..first_handshake.header.length as usize]);

@@ -14,22 +14,39 @@ use core::ops::{Deref, DerefMut};
 /// This pool manages a collection of reusable `Buf` instances to reduce allocations
 /// during DTLS operations. Buffers are returned to the pool when no longer needed
 /// and can be reused for subsequent operations.
-#[derive(Default)]
+///
+/// A buffer stays as large as the largest data it held, so what waits for reuse
+/// has a limit. Otherwise a few large datagrams would hold memory for good.
 pub struct BufferPool {
     free: VecDeque<Buf>,
+    /// Memory that `free` holds, in bytes.
+    free_bytes: usize,
+    max_free_bytes: usize,
 }
 
 impl BufferPool {
+    /// Create a pool whose free buffers hold up to `max_free_bytes`.
+    pub fn new(max_free_bytes: usize) -> Self {
+        BufferPool {
+            free: VecDeque::new(),
+            free_bytes: 0,
+            max_free_bytes,
+        }
+    }
+
     /// Take a Buffer from the pool.
     ///
     /// Creates a new buffer if none is free.
     pub fn pop(&mut self) -> Buf {
         let mut buffer = self.free.pop_front().unwrap_or_default();
+        if buffer.from_pool {
+            self.free_bytes -= buffer.memory();
+        }
         buffer.from_pool = true;
         buffer
     }
 
-    /// Return a buffer to the pool.
+    /// Return a buffer to the pool, which frees it if the pool is full.
     ///
     /// Panics if the buffer was not acquired from a pool.
     pub fn push(&mut self, mut buffer: Buf) {
@@ -37,8 +54,19 @@ impl BufferPool {
             buffer.from_pool,
             "only buffers acquired from a pool may be returned"
         );
+        if self.free_bytes + buffer.memory() > self.max_free_bytes {
+            return;
+        }
         buffer.clear();
+        self.free_bytes += buffer.memory();
         self.free.push_front(buffer);
+    }
+}
+
+#[cfg(test)]
+impl Default for BufferPool {
+    fn default() -> Self {
+        Self::new(usize::MAX)
     }
 }
 
@@ -89,6 +117,21 @@ impl Buf {
     /// Resize the buffer to the specified length, filling with the given value.
     pub fn resize(&mut self, len: usize, value: u8) {
         self.data.resize(len, value);
+    }
+
+    /// Make room for exactly `additional` more bytes.
+    pub(crate) fn reserve_exact(&mut self, additional: usize) {
+        self.data.reserve_exact(additional);
+    }
+
+    /// Free the room that the data does not use.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.data.shrink_to_fit();
+    }
+
+    /// The memory this holds, in bytes.
+    pub(crate) fn memory(&self) -> usize {
+        core::mem::size_of::<Self>() + self.data.capacity()
     }
 
     /// Convert the buffer into the underlying `Vec<u8>`.
@@ -253,6 +296,28 @@ mod tests {
         assert!(reused.is_empty());
         assert_eq!(reused.as_ptr(), allocation);
         assert!(reused.into_vec().capacity() >= 256);
+    }
+
+    #[test]
+    fn free_buffers_hold_no_more_than_the_limit() {
+        let mut pool = BufferPool::new(1000);
+        let mut buffers: Vec<Buf> = (0..4).map(|_| pool.pop()).collect();
+        for buffer in &mut buffers {
+            buffer.extend_from_slice(&[0xAA; 400]);
+        }
+        for buffer in buffers {
+            pool.push(buffer);
+        }
+        // The third does not fit. What is taken makes room again.
+        assert_eq!(pool.free.len(), 2);
+        let buffer = pool.pop();
+        assert_eq!(pool.free.len(), 1);
+        pool.push(buffer);
+        assert_eq!(pool.free.len(), 2);
+        while !pool.free.is_empty() {
+            pool.pop();
+        }
+        assert_eq!(pool.free_bytes, 0);
     }
 
     #[test]

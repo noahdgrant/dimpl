@@ -262,7 +262,11 @@ impl Server {
         // the ClientHello so they can be replayed to Server12 on fallback.
         if self.auto_mode && !self.hello_retry && self.state == State::AwaitClientHello {
             // Cap buffered fragments to prevent unbounded growth from malicious traffic
-            if self.retained_hello.len() >= MAX_RETAINED_CLIENT_HELLO {
+            let retained_bytes: usize = self.retained_hello.iter().map(Buf::memory).sum();
+            let max_bytes = self.engine.config().max_queue_rx_bytes();
+            if self.retained_hello.len() >= MAX_RETAINED_CLIENT_HELLO
+                || retained_bytes + packet.len() > max_bytes
+            {
                 return Err(Error::TooManyClientHelloFragments);
             }
             self.retained_hello.push_back(packet.to_buf());

@@ -1,0 +1,378 @@
+//! How much memory a peer makes an endpoint keep before anything it sent can
+//! be authenticated. Anyone who can forge the peer's address can send these.
+
+#![cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::Arc;
+use std::time::Instant;
+
+use dimpl::certificate::generate_self_signed_certificate;
+use dimpl::crypto::Dtls12CipherSuite;
+use dimpl::{Config, ConfigBuilder, Dtls, Output, PskResolver};
+
+/// Counts what the current thread holds, as each test runs on its own.
+struct CountingAllocator;
+
+thread_local! {
+    static HELD: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(change: isize) {
+    let _ = HELD.try_with(|held| {
+        held.set(held.get() + change);
+        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(held.get())));
+    });
+}
+
+// SAFETY: every call goes to the system allocator unchanged.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size() as isize);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count(-(layout.size() as isize));
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+const HANDSHAKE: u8 = 22;
+const CHANGE_CIPHER_SPEC: u8 = 20;
+const ALERT: u8 = 21;
+const CERTIFICATE: u8 = 11;
+
+/// What small devices would configure: some datagrams of 1280 bytes.
+const SMALL_LIMIT: usize = 4096;
+
+#[derive(Clone, Copy, Debug)]
+enum Endpoint {
+    PskClient12,
+    PskServer12,
+    PskServer12WithoutCookie,
+    CertificateClient12,
+    Client13,
+    Server13,
+    AutoServer,
+}
+
+const ENDPOINTS: [Endpoint; 7] = [
+    Endpoint::PskClient12,
+    Endpoint::PskServer12,
+    Endpoint::PskServer12WithoutCookie,
+    Endpoint::CertificateClient12,
+    Endpoint::Client13,
+    Endpoint::Server13,
+    Endpoint::AutoServer,
+];
+
+struct FixedPsk;
+
+impl PskResolver for FixedPsk {
+    fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+        Some(b"0123456789abcdef".to_vec())
+    }
+}
+
+/// An endpoint that waits for its peer, with nothing left to send.
+fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
+    let now = Instant::now();
+    let psk_suite = [Dtls12CipherSuite::PSK_AES128_CCM_8];
+    let config = match endpoint {
+        Endpoint::PskClient12 => config
+            .dtls12_cipher_suites(&psk_suite)
+            .with_psk_client(b"device".to_vec(), Arc::new(FixedPsk)),
+        Endpoint::PskServer12 | Endpoint::PskServer12WithoutCookie => config
+            .dtls12_cipher_suites(&psk_suite)
+            .use_server_cookie(matches!(endpoint, Endpoint::PskServer12))
+            .with_psk_server(None, Arc::new(FixedPsk)),
+        _ => config,
+    };
+    let config = Arc::new(config.build().expect("config"));
+    let certificate = generate_self_signed_certificate().expect("certificate");
+    let mut dtls = match endpoint {
+        Endpoint::PskClient12 | Endpoint::PskServer12 | Endpoint::PskServer12WithoutCookie => {
+            Dtls::new_12_psk(config, now)
+        }
+        Endpoint::CertificateClient12 => Dtls::new_12(config, certificate, now),
+        Endpoint::Client13 | Endpoint::Server13 => Dtls::new_13(config, certificate, now),
+        Endpoint::AutoServer => Dtls::new_auto(config, certificate, now),
+    };
+    dtls.set_active(matches!(
+        endpoint,
+        Endpoint::PskClient12 | Endpoint::CertificateClient12 | Endpoint::Client13
+    ));
+    dtls.handle_timeout(now).expect("start");
+    drain(&mut dtls);
+    dtls
+}
+
+fn drain(dtls: &mut Dtls) {
+    let mut buffer = [0; 2048];
+    while !matches!(dtls.poll_output(&mut buffer), Output::Timeout(_)) {}
+}
+
+fn record(content_type: u8, epoch: u8, seq: u32, fragment: &[u8]) -> Vec<u8> {
+    let mut out = vec![content_type, 0xfe, 0xfd, 0, epoch, 0, 0];
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
+    out.extend_from_slice(fragment);
+    out
+}
+
+/// A piece of a message that claims to be `length` long.
+fn message(kind: u8, length: u32, seq: u16, offset: u32, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind];
+    out.extend_from_slice(&length.to_be_bytes()[1..]);
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&offset.to_be_bytes()[1..]);
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    out.extend_from_slice(body);
+    out
+}
+
+/// A datagram of `records`, each with `messages` pieces of `body` bytes.
+///
+/// They belong to the message after the one an endpoint waits for, so none
+/// can be used yet. Each datagram sorts before the last, so that a full queue
+/// gives up an entry for it.
+fn pieces(index: u32, records: u32, messages: u32, body: usize) -> Vec<u8> {
+    let body = vec![7; body];
+    let first = 0x00f0_0000 - index * records * messages * body.len().max(1) as u32;
+    let mut out = Vec::new();
+    for r in 0..records {
+        let mut fragment = Vec::new();
+        for m in 0..messages {
+            let offset = first + (r * messages + m) * body.len() as u32;
+            fragment.extend(message(CERTIFICATE, 0x00ff_ffff, 1, offset, &body));
+        }
+        out.extend(record(HANDSHAKE, 0, index * records + r, &fragment));
+    }
+    out
+}
+
+type Shape = (&'static str, fn(u32) -> Vec<u8>);
+
+const SHAPES: [Shape; 15] = [
+    ("one byte of a message of 16 MiB", |i| pieces(i, 1, 1, 1)),
+    ("8 records with a byte each", |i| pieces(i, 8, 1, 1)),
+    ("8 records with 8 messages each", |i| pieces(i, 8, 8, 1)),
+    ("16 records with 8 messages each", |i| pieces(i, 16, 8, 1)),
+    ("8 messages of no bytes", |i| pieces(i, 1, 8, 0)),
+    ("one large record", |i| pieces(i, 1, 1, 1200)),
+    ("records of all sizes", |i| {
+        pieces(i, 1 + i % 8, 1 + i % 3, (i as usize * 37) % 50)
+    }),
+    // A buffer that was large once stays so when it is used again.
+    ("one large record, at each place", |i| {
+        let mut out = Vec::new();
+        for place in 0..8 {
+            let size = if place == i % 8 { 1100 } else { 1 };
+            let offset = 0x00f0_0000 - i * 16 + place;
+            let fragment = message(CERTIFICATE, 0x00ff_ffff, 1, offset, &vec![0; size]);
+            out.extend(record(HANDSHAKE, 0, i * 8 + place, &fragment));
+        }
+        out
+    }),
+    ("messages no flight reaches", |i| {
+        record(
+            HANDSHAKE,
+            0,
+            i,
+            &message(CERTIFICATE, 2000, 500, 0, &[0; 1000]),
+        )
+    }),
+    ("records without a message", |i| {
+        [i * 2, i * 2 + 1]
+            .map(|seq| record(HANDSHAKE, 0, seq, &[0]))
+            .concat()
+    }),
+    ("empty records", |i| record(HANDSHAKE, 0, i, &[])),
+    ("ChangeCipherSpec", |i| {
+        (0..8)
+            .flat_map(|r| record(CHANGE_CIPHER_SPEC, 0, i * 8 + r, &[1]))
+            .collect()
+    }),
+    ("ciphertext after a piece", |i| {
+        let mut out = pieces(i, 1, 1, 1);
+        for seq in 0..7 {
+            out.extend(record(HANDSHAKE, 1, i * 7 + seq, &[0; 150]));
+        }
+        out
+    }),
+    ("ciphertext of DTLS 1.3 after a piece", |i| {
+        let mut out = pieces(i, 1, 1, 1);
+        for seq in 0..15 {
+            out.extend_from_slice(&[0x2e, 0, seq, 0, 60]);
+            out.extend_from_slice(&[0; 60]);
+        }
+        out
+    }),
+    ("alerts and garbage", |i| {
+        let mut out = record(ALERT, 0, i, &[1, 90]);
+        out.extend_from_slice(&[0xff; 500]);
+        out
+    }),
+];
+
+/// The most that the endpoint held more than at first, as it took the datagrams.
+fn most_held(dtls: &mut Dtls, datagrams: impl Iterator<Item = Vec<u8>>) -> usize {
+    let first = HELD.get();
+    let mut most = 0;
+    for datagram in datagrams {
+        // The auto server gives up at some time, which the caller sees.
+        let _ = dtls.handle_packet(&datagram);
+        drain(dtls);
+        drop(datagram);
+        most = most.max(HELD.get() - first);
+    }
+    most as usize
+}
+
+/// The queue has the limit, and so have the buffers that wait to be used
+/// again. The auto server also keeps the datagrams for a DTLS 1.2 server.
+fn bound(endpoint: Endpoint, limit: usize) -> usize {
+    let parts = match endpoint {
+        Endpoint::AutoServer => 3,
+        _ => 2,
+    };
+    // For the queues themselves.
+    let queues = 1024;
+    parts * limit + queues
+}
+
+#[test]
+fn forged_datagrams_hold_no_more_than_the_limit() {
+    for endpoint in ENDPOINTS {
+        for (shape, datagram) in SHAPES {
+            let config = Config::builder().max_queue_rx_bytes(SMALL_LIMIT);
+            let mut dtls = waiting(endpoint, config);
+            let most = most_held(&mut dtls, (0..300).map(datagram));
+            assert!(
+                most <= bound(endpoint, SMALL_LIMIT),
+                "{endpoint:?} holds {most} bytes for: {shape}"
+            );
+        }
+    }
+}
+
+#[test]
+fn forged_datagrams_of_all_shapes_together_hold_no_more_than_the_limit() {
+    for endpoint in ENDPOINTS {
+        let config = Config::builder().max_queue_rx_bytes(SMALL_LIMIT);
+        let mut dtls = waiting(endpoint, config);
+        let datagrams = (0..3000).map(|i| SHAPES[(i * 7 % 15) as usize].1(i));
+        let most = most_held(&mut dtls, datagrams);
+        assert!(
+            most <= bound(endpoint, SMALL_LIMIT),
+            "{endpoint:?} holds {most} bytes"
+        );
+    }
+}
+
+#[test]
+fn the_default_limit_holds_for_the_largest_datagrams() {
+    let limit = Config::default().max_queue_rx_bytes();
+    for endpoint in ENDPOINTS {
+        let mut dtls = waiting(endpoint, Config::builder());
+        let most = most_held(&mut dtls, (0..100).map(|i| pieces(i, 4, 1, 16_000)));
+        assert!(
+            most <= bound(endpoint, limit),
+            "{endpoint:?} holds {most} bytes"
+        );
+    }
+}
+
+#[test]
+fn one_forged_datagram_holds_little_more_than_its_size() {
+    // What the queue knows of a record and a message, on a 64-bit machine.
+    const RECORD: usize = 160;
+    const MESSAGE: usize = 32;
+    for endpoint in ENDPOINTS {
+        for (records, messages, body) in [(1, 1, 1), (8, 1, 1), (8, 8, 1), (4, 2, 200)] {
+            let mut dtls = waiting(endpoint, Config::builder());
+            let datagram = pieces(0, records, messages, body);
+            let copies = match endpoint {
+                Endpoint::AutoServer => 2,
+                _ => 1,
+            };
+            let records = records as usize;
+            let known = records * (RECORD + messages as usize * MESSAGE);
+            let queues = 256;
+            let bound = copies * datagram.len() + known + queues;
+            let most = most_held(&mut dtls, [datagram].into_iter());
+            assert!(most <= bound, "{endpoint:?} holds {most}, not {bound}");
+        }
+    }
+}
+
+/// A server that nobody has authenticated can also send whole messages. They
+/// are put together, and kept for the hash of the handshake.
+#[test]
+fn a_forged_flight_of_large_messages_is_bounded() {
+    let config = Config::builder().max_queue_rx_bytes(SMALL_LIMIT);
+    let mut client = waiting(Endpoint::PskClient12, config);
+
+    let mut hello_verify = vec![0xfe, 0xff, 255];
+    hello_verify.extend_from_slice(&[1; 255]);
+    let mut server_hello = vec![0xfe, 0xfd];
+    server_hello.extend_from_slice(&[2; 32]);
+    server_hello.extend_from_slice(&[0, 0xc0, 0xa8, 0]); // PSK_AES128_CCM_8
+    server_hello.extend_from_slice(&3008u16.to_be_bytes());
+    server_hello.extend_from_slice(&[0, 23, 0, 0]); // extended master secret
+    server_hello.extend_from_slice(&[0xff, 0x77]); // unknown
+    server_hello.extend_from_slice(&3000u16.to_be_bytes());
+    server_hello.extend_from_slice(&[0; 3000]);
+    let mut key_exchange = 3000u16.to_be_bytes().to_vec();
+    key_exchange.extend_from_slice(&[b'h'; 3000]);
+
+    let mut datagrams = Vec::new();
+    let mut seq = 0;
+    for (number, (kind, body)) in [
+        (3, hello_verify),
+        (2, server_hello),
+        (12, key_exchange),
+        (14, Vec::new()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for i in 0..20 {
+            datagrams.push(SHAPES[7].1(i));
+        }
+        let length = body.len() as u32;
+        let mut offset = 0;
+        // An empty message is one empty piece.
+        let last = body.chunks(1000).count().max(1);
+        for piece in body.chunks(1000).chain([&[][..]]).take(last) {
+            let piece_message = message(kind, length, number as u16, offset, piece);
+            datagrams.push(record(HANDSHAKE, 0, 1_000_000 + seq, &piece_message));
+            offset += piece.len() as u32;
+            seq += 1;
+        }
+    }
+    // What the test itself holds goes away as the client takes the datagrams.
+    let first = HELD.get();
+    let mut taken = 0;
+    let mut most = 0;
+    for datagram in &datagrams {
+        taken += 1;
+        let _ = client.handle_packet(datagram);
+        drain(&mut client);
+        most = most.max(HELD.get() - first);
+    }
+    assert_eq!(taken, datagrams.len());
+    assert!(format!("{client:?}").contains("AwaitChangeCipherSpec"));
+    // The queue, the free buffers, the message put together, and the hash of
+    // all messages with the two large ones.
+    assert!(
+        most <= 5 * SMALL_LIMIT as isize,
+        "the client holds {most} bytes"
+    );
+}

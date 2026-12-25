@@ -21,6 +21,11 @@ impl QueueRx {
     pub fn new() -> Self {
         Self(VecDeque::new())
     }
+
+    /// The memory that the first `count` entries hold, in bytes.
+    pub fn memory_of_first(&self, count: usize) -> usize {
+        self.0.iter().take(count).map(Incoming::memory).sum()
+    }
 }
 
 impl Deref for QueueRx {

@@ -66,6 +66,7 @@ use crate::crypto::rust_crypto;
 pub struct Config {
     mtu: usize,
     max_queue_rx: usize,
+    max_queue_rx_bytes: usize,
     max_queue_tx: usize,
     require_client_certificate: bool,
     use_server_cookie: bool,
@@ -88,6 +89,7 @@ impl Config {
         ConfigBuilder {
             mtu: 1150,
             max_queue_rx: 30,
+            max_queue_rx_bytes: 64 * 1024,
             max_queue_tx: 10,
             require_client_certificate: true,
             use_server_cookie: true,
@@ -117,6 +119,14 @@ impl Config {
     #[inline(always)]
     pub fn max_queue_rx(&self) -> usize {
         self.max_queue_rx
+    }
+
+    /// Max memory for incoming packets that cannot be authenticated yet, in bytes.
+    ///
+    /// See [`ConfigBuilder::max_queue_rx_bytes`].
+    #[inline(always)]
+    pub fn max_queue_rx_bytes(&self) -> usize {
+        self.max_queue_rx_bytes
     }
 
     /// Max amount of outgoing packets to buffer.
@@ -329,6 +339,7 @@ impl Config {
 pub struct ConfigBuilder {
     mtu: usize,
     max_queue_rx: usize,
+    max_queue_rx_bytes: usize,
     max_queue_tx: usize,
     require_client_certificate: bool,
     use_server_cookie: bool,
@@ -360,6 +371,26 @@ impl ConfigBuilder {
     /// Defaults to 30.
     pub fn max_queue_rx(mut self, max_queue_rx: usize) -> Self {
         self.max_queue_rx = max_queue_rx;
+        self
+    }
+
+    /// Set the max memory for incoming packets that cannot be authenticated yet,
+    /// in bytes.
+    ///
+    /// Until the peer's keys are installed, anyone who can forge the peer's
+    /// address can fill the receive queue. This limits what the queue holds,
+    /// with what it has to know of each packet. Beyond it packets are dropped,
+    /// like ones lost in transit. Once there are keys only
+    /// [`Self::max_queue_rx`] applies.
+    ///
+    /// The buffers that wait to be reused have the same limit, and so have the
+    /// packets that [`crate::Dtls::new_auto`] keeps for a fallback to DTLS 1.2.
+    ///
+    /// The largest flight of the peer must fit, with some hundred bytes more
+    /// for each packet. A small device that only uses pre-shared keys can do
+    /// with 4 KiB. Certificates need more. Defaults to 64 KiB.
+    pub fn max_queue_rx_bytes(mut self, max_queue_rx_bytes: usize) -> Self {
+        self.max_queue_rx_bytes = max_queue_rx_bytes;
         self
     }
 
@@ -693,6 +724,7 @@ impl ConfigBuilder {
         Ok(Config {
             mtu: self.mtu,
             max_queue_rx: self.max_queue_rx,
+            max_queue_rx_bytes: self.max_queue_rx_bytes,
             max_queue_tx: self.max_queue_tx,
             require_client_certificate: self.require_client_certificate,
             use_server_cookie: self.use_server_cookie,
@@ -741,6 +773,7 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("mtu", &self.mtu)
             .field("max_queue_rx", &self.max_queue_rx)
+            .field("max_queue_rx_bytes", &self.max_queue_rx_bytes)
             .field("max_queue_tx", &self.max_queue_tx)
             .field(
                 "require_client_certificate",
@@ -767,6 +800,7 @@ impl fmt::Debug for ConfigBuilder {
         f.debug_struct("ConfigBuilder")
             .field("mtu", &self.mtu)
             .field("max_queue_rx", &self.max_queue_rx)
+            .field("max_queue_rx_bytes", &self.max_queue_rx_bytes)
             .field("max_queue_tx", &self.max_queue_tx)
             .field(
                 "require_client_certificate",

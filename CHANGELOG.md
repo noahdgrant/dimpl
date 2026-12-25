@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Limit the memory of received packets before there are keys; new `max_queue_rx_bytes`, 64 KiB by default
   * Keep received handshake fragments without room for a parsed message
   * Accept a crypto provider without DTLS 1.3 cipher suites if it has a PSK suite
   * Remove unused signature feature

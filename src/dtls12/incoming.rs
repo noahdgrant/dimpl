@@ -38,6 +38,18 @@ impl Incoming {
     pub fn into_records(self) -> impl Iterator<Item = Record> {
         self.records.records.into_vec().into_iter()
     }
+
+    /// Free the room that reused buffers have beyond their record.
+    pub fn shrink_to_fit(&mut self) {
+        for record in &mut self.records.records {
+            record.buffer.shrink_to_fit();
+        }
+    }
+
+    /// The memory this holds, in bytes.
+    pub fn memory(&self) -> usize {
+        self.records().iter().map(Record::memory).sum()
+    }
 }
 
 impl Incoming {
@@ -373,6 +385,14 @@ impl Record {
 
     pub fn buffer(&self) -> &[u8] {
         &self.buffer
+    }
+
+    /// The memory this holds, in bytes.
+    fn memory(&self) -> usize {
+        size_of::<Box<ParsedRecord>>()
+            + self.buffer.memory()
+            + size_of::<ParsedRecord>()
+            + self.parsed.handshakes.capacity() * size_of::<HandshakeFragment>()
     }
 
     pub(crate) fn into_buffer(self) -> Buf {

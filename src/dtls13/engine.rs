@@ -219,7 +219,7 @@ impl Engine {
 
         let aead_encryption_threshold =
             jittered_aead_threshold(config.aead_encryption_limit(), &mut rng);
-        let mut buffers_free = BufferPool::default();
+        let mut buffers_free = BufferPool::new(config.max_queue_rx_bytes());
         let transcript = buffers_free.pop();
 
         Self {
@@ -411,7 +411,7 @@ impl Engine {
         }
     }
 
-    fn insert_incoming_handshake(&mut self, incoming: Incoming) -> Result<bool, Error> {
+    fn insert_incoming_handshake(&mut self, mut incoming: Incoming) -> Result<bool, Error> {
         let first_record = incoming.first();
         let handshake = first_record
             .first_handshake()
@@ -495,8 +495,7 @@ impl Engine {
 
         match search_result {
             Err(index) => {
-                let sorts_before_last = index < self.queue_rx.len();
-                if !self.make_room(sorts_before_last) {
+                if !self.make_room(index, &mut incoming) {
                     self.recycle_incoming(incoming);
                     return Ok(false);
                 }
@@ -532,7 +531,7 @@ impl Engine {
                         .unwrap_or(false);
                     existing_corrupt && incoming_ok
                 };
-                if should_replace {
+                if should_replace && self.can_replace(index, &mut incoming) {
                     for record in incoming.records().iter() {
                         let seq = record.record().sequence;
                         if seq.epoch >= 2 && record.record().content_type == ContentType::Handshake
@@ -568,34 +567,51 @@ impl Engine {
         Incoming::from_records(fresh.into())
     }
 
-    /// Whether the queue has room for another entry.
+    /// Whether the queue has room for `incoming` at `index`.
     ///
     /// Until the peer's keys are installed nothing queued is authenticated, so
-    /// a full queue may give up its last entry for a fragment the handshake
-    /// reaches sooner. Otherwise the caller drops the datagram, like one lost
-    /// in transit.
-    fn make_room(&mut self, may_evict_last: bool) -> bool {
-        if self.queue_rx.len() < self.config.max_queue_rx() {
-            return true;
+    /// the memory of the queue has a limit too, and a full queue may give up
+    /// its last entries for a fragment the handshake reaches sooner. Otherwise
+    /// the caller drops the datagram, like one lost in transit.
+    fn make_room(&mut self, index: usize, incoming: &mut Incoming) -> bool {
+        let max = self.config.max_queue_rx();
+        if self.peer_encryption_enabled {
+            if self.queue_rx.len() < max {
+                return true;
+            }
+        } else {
+            incoming.shrink_to_fit();
+            let max_bytes = self.config.max_queue_rx_bytes();
+            let room = max_bytes.saturating_sub(incoming.memory());
+            let fits_before_index = index < max
+                && incoming.memory() <= max_bytes
+                && self.queue_rx.memory_of_first(index) <= room;
+            if fits_before_index {
+                while self.queue_rx.len() >= max || self.queue_rx.memory_of_first(max) > room {
+                    // unwrap: is ok because without the entries from index it fits
+                    let last = self.queue_rx.pop_back().unwrap();
+                    self.recycle_incoming(last);
+                }
+                return true;
+            }
         }
 
-        if self.peer_encryption_enabled || !may_evict_last {
-            debug!(
-                "Receive queue full (max {}): {:?}",
-                self.config.max_queue_rx(),
-                self.queue_rx
-            );
-            return false;
-        }
-
-        if let Some(last) = self.queue_rx.pop_back() {
-            self.recycle_incoming(last);
-        }
-
-        true
+        debug!("Receive queue full (max {max}): {:?}", self.queue_rx);
+        false
     }
 
-    fn insert_incoming_non_handshake(&mut self, incoming: Incoming) -> Result<(), Error> {
+    /// Whether the queue has the memory for `incoming` in place of an entry.
+    fn can_replace(&self, index: usize, incoming: &mut Incoming) -> bool {
+        if self.peer_encryption_enabled {
+            return true;
+        }
+        incoming.shrink_to_fit();
+        let others =
+            self.queue_rx.memory_of_first(self.queue_rx.len()) - self.queue_rx[index].memory();
+        others + incoming.memory() <= self.config.max_queue_rx_bytes()
+    }
+
+    fn insert_incoming_non_handshake(&mut self, mut incoming: Incoming) -> Result<(), Error> {
         let first = incoming.first();
         let seq_current = first.record().sequence;
 
@@ -604,9 +620,15 @@ impl Engine {
             .binary_search_by_key(&seq_current, |item| item.first().record().sequence);
 
         match search_result {
-            // Record order alone cannot justify evicting a queued entry.
-            Err(index) if self.make_room(false) => self.queue_rx.insert(index, incoming),
-            Err(_) => self.recycle_incoming(incoming),
+            Err(index) => {
+                // Record order alone cannot justify evicting a queued entry, so
+                // ask for room at the end.
+                if self.make_room(self.queue_rx.len(), &mut incoming) {
+                    self.queue_rx.insert(index, incoming);
+                } else {
+                    self.recycle_incoming(incoming);
+                }
+            }
             Ok(_) => {
                 // Duplicate - silently drop. For encrypted records (epoch >= 2) the replay
                 // window filters most duplicates, but undecrypted ciphertext records can
@@ -1004,6 +1026,8 @@ impl Engine {
         if save_fragment {
             let mut clone = self.buffers_free.pop();
             clone.extend_from_slice(&fragment);
+            // A reused buffer may be large, and this is kept for the whole flight.
+            clone.shrink_to_fit();
             self.flight_saved_records.push(Entry {
                 content_type,
                 epoch: 0,
@@ -1093,6 +1117,8 @@ impl Engine {
         if save_fragment {
             let mut clone = self.buffers_free.pop();
             clone.extend_from_slice(&fragment);
+            // A reused buffer may be large, and this is kept for the whole flight.
+            clone.shrink_to_fit();
             self.flight_saved_records.push(Entry {
                 content_type,
                 epoch,
@@ -2835,6 +2861,72 @@ mod tests {
     }
 
     #[test]
+    fn queue_has_a_limit_in_bytes_until_peer_keys_are_installed() {
+        let datagram = |seq: u16, body: usize| {
+            let mut packet = plaintext_handshake(seq);
+            packet[11..13].copy_from_slice(&(12 + body as u16).to_be_bytes());
+            packet[15..17].copy_from_slice(&(body as u16).to_be_bytes());
+            packet[23..25].copy_from_slice(&(body as u16).to_be_bytes());
+            packet.resize(25 + body, 0);
+            packet
+        };
+        let config = Config::builder()
+            .max_queue_rx_bytes(4096)
+            .build()
+            .expect("valid config");
+        let cert = generate_self_signed_certificate().expect("gen cert");
+        let mut engine = Engine::new(Arc::new(config), cert);
+        let queue = |engine: &mut Engine, seq, body| {
+            engine
+                .parse_packet(&datagram(seq, body))
+                .expect("queue or drop fragment");
+            let queued: Vec<u16> = engine
+                .queue_rx
+                .iter()
+                .filter_map(|incoming| incoming.first().first_handshake())
+                .map(|handshake| handshake.header.message_seq)
+                .collect();
+            queued
+        };
+
+        assert_eq!(queue(&mut engine, 5, 1200), [5]);
+        assert_eq!(queue(&mut engine, 3, 600), [3, 5]);
+        assert_eq!(queue(&mut engine, 4, 1200), [3, 4, 5]);
+        // Later than all others, so it is dropped.
+        assert_eq!(queue(&mut engine, 6, 1200), [3, 4, 5]);
+        // Too large on its own, and too large with what sorts before it. Neither
+        // costs an entry.
+        assert_eq!(queue(&mut engine, 2, 4096), [3, 4, 5]);
+        assert_eq!(queue(&mut engine, 5, 3000), [3, 4, 5]);
+        // Needed sooner, and larger than the last entry.
+        assert_eq!(queue(&mut engine, 2, 2200), [2, 3]);
+        assert!(engine.queue_rx.memory_of_first(usize::MAX) <= 4096);
+
+        let incoming = Incoming::parse_packet(&datagram(6, 4096), &mut engine);
+        let mut incoming = incoming.expect("parse").expect("record");
+        engine.peer_encryption_enabled = true;
+        assert!(engine.make_room(2, &mut incoming));
+    }
+
+    #[test]
+    fn default_queue_holds_as_many_datagrams_as_max_queue_rx() {
+        let cert = generate_self_signed_certificate().expect("gen cert");
+        let mut engine = Engine::new(Arc::new(Config::default()), cert);
+        let max = engine.config.max_queue_rx();
+        for i in (0..max as u32).rev() {
+            // Of one message, so that all are within a flight.
+            let mut packet = plaintext_handshake(1);
+            packet[11..13].copy_from_slice(&(12 + 1475u16).to_be_bytes());
+            packet[14..17].copy_from_slice(&[0, 0xff, 0xff]);
+            packet[19..22].copy_from_slice(&(i * 1475).to_be_bytes()[1..]);
+            packet[23..25].copy_from_slice(&1475u16.to_be_bytes());
+            packet.resize(1500, 0);
+            engine.parse_packet(&packet).expect("queue fragment");
+        }
+        assert_eq!(engine.queue_rx.len(), max);
+    }
+
+    #[test]
     fn full_queue_keeps_its_entries_once_peer_keys_are_installed() {
         let config = Config::builder()
             .max_queue_rx(1)
@@ -2845,9 +2937,12 @@ mod tests {
         engine
             .parse_packet(&plaintext_handshake(1))
             .expect("fill the queue");
+        let mut incoming = Incoming::parse_packet(&plaintext_handshake(0), &mut engine)
+            .expect("parse fragment")
+            .expect("packet contains a record");
         engine.peer_encryption_enabled = true;
 
-        assert!(!engine.make_room(true));
+        assert!(!engine.make_room(0, &mut incoming));
         assert_eq!(engine.queue_rx.len(), 1);
     }
 

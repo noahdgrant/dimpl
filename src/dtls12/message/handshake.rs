@@ -131,6 +131,9 @@ impl Handshake {
         handled
             .try_push(first_handshake)
             .map_err(|_| crate::InternalError::too_many_records())?;
+        // The caller has seen that all of the message is there, so its length is
+        // not just a claim.
+        buffer.reserve_exact(first_handshake.header.length as usize);
         buffer.extend_from_slice(first_handshake.body(first_buffer));
 
         for (handshake, source_buf) in iter {
@@ -182,6 +185,7 @@ impl Handshake {
 
         // If transcript is provided, write the handshake header + body after parsing succeeds.
         if let Some(transcript) = transcript {
+            transcript.reserve_exact(12 + buffer.len());
             transcript.push(first_handshake.header.msg_type.as_u8());
             transcript.extend_from_slice(&first_handshake.header.length.to_be_bytes()[1..]);
             transcript.extend_from_slice(&first_handshake.header.message_seq.to_be_bytes());
