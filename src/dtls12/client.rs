@@ -1665,4 +1665,70 @@ mod tests {
 
         assert!(matches!(err, Error::InvalidState(_)));
     }
+
+    /// Both ends have the same keys, so the server's Finished decrypts. Only
+    /// its content tells that the two have not seen the same handshake.
+    #[test]
+    fn finished_for_another_handshake_is_refused() {
+        struct FixedPsk;
+
+        impl crate::PskResolver for FixedPsk {
+            fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+                Some(b"0123456789abcdef".to_vec())
+            }
+        }
+
+        fn packets(mut poll: impl FnMut(&mut [u8]) -> Option<usize>) -> Vec<Vec<u8>> {
+            let mut buffer = [0; 2048];
+            let mut packets = Vec::new();
+            while let Some(length) = poll(&mut buffer) {
+                packets.push(buffer[..length].to_vec());
+            }
+            packets
+        }
+
+        fn length(output: Output<'_>) -> Option<usize> {
+            match output {
+                Output::Packet(packet) => Some(packet.len()),
+                Output::Connected => Some(0),
+                _ => None,
+            }
+        }
+
+        let now = Instant::now();
+        let builder = || {
+            Config::builder()
+                .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
+                .srtp_profiles(&[])
+        };
+        let config = builder().with_psk_client(b"device".to_vec(), Arc::new(FixedPsk));
+        let mut client = Client::new_psk(Arc::new(config.build().expect("config")), now);
+        let config = builder().with_psk_server(None, Arc::new(FixedPsk));
+        let mut server = Server::new_psk(Arc::new(config.build().expect("config")), now);
+        client.handle_timeout(now).expect("start client");
+        server.handle_timeout(now).expect("start server");
+
+        let mut result = Ok(());
+        while result.is_ok() && client.state != State::AwaitApplicationData {
+            for packet in packets(|buffer| length(client.poll_output(buffer))) {
+                server.handle_packet(&packet).expect("server takes it");
+            }
+            if client.state == State::AwaitChangeCipherSpec {
+                // One more message in what the client has seen
+                client
+                    .engine
+                    .create_handshake(MessageType::Finished, |_, _| Ok(()))
+                    .expect("change the transcript");
+            }
+            for packet in packets(|buffer| length(server.poll_output(buffer))) {
+                result = result.and_then(|()| client.handle_packet(&packet));
+            }
+        }
+        assert_eq!(
+            result,
+            Err(Error::SecurityError(
+                crate::SecurityError::ServerFinishedVerificationFailed
+            ))
+        );
+    }
 }

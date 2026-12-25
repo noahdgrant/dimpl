@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dimpl::crypto::Dtls12CipherSuite;
-use dimpl::{Config, ConfigBuilder, Dtls, Error, Output, PskClient, PskResolver};
+use dimpl::{Config, ConfigBuilder, Dtls, Error, Output, PskClient, PskResolver, SecurityError};
 
 const IDENTITY: &[u8] = b"my-device";
 const KEY: &[u8] = b"0123456789abcdef";
@@ -286,4 +286,213 @@ fn connects_over_bad_network(config: fn() -> ConfigBuilder, seed: u64) {
         }
     }
     panic!("no data both ways with seed {seed}: {client:?}, {server:?}");
+}
+
+fn record(content_type: u8, epoch: u8, seq: u8, fragment: &[u8]) -> Vec<u8> {
+    let mut out = vec![content_type, 0xfe, 0xfd, 0, epoch, 0, 0, 0, 0, 0, seq];
+    out.extend((fragment.len() as u16).to_be_bytes());
+    out.extend(fragment);
+    out
+}
+
+/// A whole handshake message in a record of its own.
+fn message(kind: u8, epoch: u8, message_seq: u8, body: &[u8]) -> Vec<u8> {
+    let length = &(body.len() as u32).to_be_bytes()[1..];
+    let mut out = vec![kind];
+    out.extend(length);
+    out.extend([0, message_seq, 0, 0, 0]);
+    out.extend(length);
+    out.extend(body);
+    record(22, epoch, 50 + 2 * message_seq, &out)
+}
+
+const DTLS_1_0: [u8; 2] = [0xfe, 0xff];
+const DTLS_1_2: [u8; 2] = [0xfe, 0xfd];
+const PSK_AES128_CCM_8: u16 = 0xc0a8;
+
+fn server_hello(version: [u8; 2], suite: u16, compression: u8, ems: bool) -> Vec<u8> {
+    let mut out = version.to_vec();
+    out.extend([2; 32]);
+    out.push(0);
+    out.extend(suite.to_be_bytes());
+    out.push(compression);
+    // Extended master secret, or an empty renegotiation info
+    out.extend(if ems {
+        [0, 4, 0, 23, 0, 0]
+    } else {
+        [0, 4, 0xff, 1, 0, 0]
+    });
+    out
+}
+
+/// A client that has sent its ClientHello.
+fn waiting_client(config: fn() -> ConfigBuilder) -> PskClient {
+    let now = Instant::now();
+    let (mut client, _) = endpoints(config, now);
+    client.handle_timeout(now).expect("start");
+    Observed::default().drain_client(&mut client);
+    client
+}
+
+fn error_for(config: fn() -> ConfigBuilder, server_hello: &[u8]) -> SecurityError {
+    let result = waiting_client(config).handle_packet(&message(2, 0, 0, server_hello));
+    match result {
+        Err(Error::SecurityError(error)) => error,
+        other => panic!("not refused for its security: {other:?}"),
+    }
+}
+
+#[test]
+fn accepts_what_it_offered() {
+    let hello = server_hello(DTLS_1_2, PSK_AES128_CCM_8, 0, true);
+    waiting_client(config)
+        .handle_packet(&message(2, 0, 0, &hello))
+        .expect("what was offered");
+}
+
+#[test]
+fn refuses_another_version() {
+    let error = error_for(config, &server_hello(DTLS_1_0, PSK_AES128_CCM_8, 0, true));
+    assert!(matches!(error, SecurityError::UnsupportedServerVersion(_)));
+}
+
+#[test]
+fn refuses_compression() {
+    let error = error_for(config, &server_hello(DTLS_1_2, PSK_AES128_CCM_8, 1, true));
+    assert!(matches!(
+        error,
+        SecurityError::UnsupportedServerCompression(_)
+    ));
+}
+
+#[test]
+fn refuses_a_server_without_extended_master_secret() {
+    let error = error_for(config, &server_hello(DTLS_1_2, PSK_AES128_CCM_8, 0, false));
+    assert_eq!(error, SecurityError::ExtendedMasterSecretNotNegotiated);
+}
+
+#[test]
+fn refuses_a_suite_that_was_not_offered() {
+    // ECDHE_PSK_CHACHA20_POLY1305_SHA256 fits a pre-shared key too.
+    let error = error_for(config, &server_hello(DTLS_1_2, 0xccac, 0, true));
+    assert!(matches!(
+        error,
+        SecurityError::ServerSelectedDisallowedCipherSuite(_)
+    ));
+
+    // NULL_WITH_NULL_NULL and PSK_WITH_AES_128_CBC_SHA256
+    for suite in [0x0000, 0x00ae] {
+        let error = error_for(config, &server_hello(DTLS_1_2, suite, 0, true));
+        assert_eq!(error, SecurityError::ServerSelectedUnknownCipherSuite);
+    }
+}
+
+/// The configuration allows it, but the server would show a certificate that
+/// nobody checks, and need not know the key.
+#[test]
+fn refuses_a_suite_without_the_pre_shared_key() {
+    fn with_certificate_suite() -> ConfigBuilder {
+        Config::builder().dtls12_cipher_suites(&[
+            Dtls12CipherSuite::PSK_AES128_CCM_8,
+            Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
+        ])
+    }
+
+    let error = error_for(
+        with_certificate_suite,
+        &server_hello(DTLS_1_2, 0xc02b, 0, true),
+    );
+    assert!(matches!(
+        error,
+        SecurityError::ServerSelectedIncompatibleCipherSuite(_)
+    ));
+}
+
+#[test]
+fn a_server_with_another_key_never_connects() {
+    struct OtherKey;
+
+    impl PskResolver for OtherKey {
+        fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+            Some(b"another key 1234".to_vec())
+        }
+    }
+
+    let now = Instant::now();
+    let (mut client, _) = endpoints(config, now);
+    let server = config()
+        .with_psk_server(None, Arc::new(OtherKey))
+        .build()
+        .expect("server config");
+    let mut server = Dtls::new_12_psk(Arc::new(server), now);
+    let (mut client_out, mut server_out) = (Observed::default(), Observed::default());
+    client.handle_timeout(now).expect("start client");
+    server.handle_timeout(now).expect("start server");
+    for _ in 0..10 {
+        client_out.drain_client(&mut client);
+        server_out.drain_server(&mut server);
+        for packet in client_out.packets.drain(..) {
+            let _ = server.handle_packet(&packet);
+        }
+        for packet in server_out.packets.drain(..) {
+            let _ = client.handle_packet(&packet);
+        }
+    }
+    assert!(!client_out.connected && !server_out.connected);
+}
+
+#[test]
+fn a_finished_without_the_key_never_connects() {
+    for length in [0, 1, 11, 12, 13, 48] {
+        for epoch in [0, 1] {
+            for finished_first in [false, true] {
+                let mut client = waiting_client(config);
+                let hello = server_hello(DTLS_1_2, PSK_AES128_CCM_8, 0, true);
+                client
+                    .handle_packet(&message(2, 0, 0, &hello))
+                    .expect("ServerHello");
+                client
+                    .handle_packet(&message(14, 0, 1, &[]))
+                    .expect("ServerHelloDone");
+                let finished = message(20, epoch, 2, &vec![0; length]);
+                let mut forged = [record(20, 0, 53, &[1]), finished];
+                if finished_first {
+                    forged.reverse();
+                }
+                for datagram in forged {
+                    let _ = client.handle_packet(&datagram);
+                }
+                let mut observed = Observed::default();
+                observed.drain_client(&mut client);
+                assert!(!observed.connected);
+            }
+        }
+    }
+}
+
+/// Before there are keys an alert ends the handshake, as nothing better is
+/// known. With them, one that is not encrypted may come from anybody.
+#[test]
+fn ignores_plaintext_alerts_once_there_are_keys() {
+    let now = Instant::now();
+    let (mut client, mut server) = endpoints(config, now);
+    let (mut client_out, mut server_out) = (Observed::default(), Observed::default());
+    client.handle_timeout(now).expect("start client");
+    server.handle_timeout(now).expect("start server");
+    exchange(&mut client, &mut server, &mut client_out, &mut server_out);
+    assert!(client_out.connected && server_out.connected);
+
+    // Fatal handshake_failure, and close_notify
+    for (seq, alert) in [(200, [2, 40]), (201, [1, 0])] {
+        client
+            .handle_packet(&record(21, 0, seq, &alert))
+            .expect("ignore the alert");
+        client_out.drain_client(&mut client);
+        assert!(!client_out.close_notify);
+    }
+    server.send_application_data(b"pong").expect("server sends");
+    client.send_application_data(b"ping").expect("client sends");
+    exchange(&mut client, &mut server, &mut client_out, &mut server_out);
+    assert_eq!(client_out.app_data, [b"pong"]);
+    assert_eq!(server_out.app_data, [b"ping"]);
 }
