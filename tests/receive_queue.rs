@@ -25,6 +25,23 @@ fn dtls12_far_ahead_fragments_do_not_block_handshake() {
     assert_handshake_completes_after(Version::Dtls12, Version::Dtls12, far_ahead_fragment);
 }
 
+#[test]
+fn auto_server_survives_large_datagrams() {
+    fn garbage(index: u16) -> Vec<u8> {
+        vec![0xff; 65_000 - index as usize]
+    }
+
+    for client in [Version::Dtls12, Version::Dtls13] {
+        assert_handshake_completes_after(Version::Auto, client, garbage);
+        // Not one of them fits here.
+        let config = Config::builder()
+            .max_queue_rx_bytes(16 * 1024)
+            .build()
+            .expect("config");
+        assert_handshake_completes_with(config, Version::Auto, client, garbage);
+    }
+}
+
 /// Send the server more unauthenticated datagrams than the default queue of
 /// 30 holds, then connect a real client.
 fn assert_handshake_completes_after(

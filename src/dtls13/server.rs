@@ -261,15 +261,7 @@ impl Server {
         // In auto-sense mode, buffer raw packets while still waiting for
         // the ClientHello so they can be replayed to Server12 on fallback.
         if self.auto_mode && !self.hello_retry && self.state == State::AwaitClientHello {
-            // Cap buffered fragments to prevent unbounded growth from malicious traffic
-            let retained_bytes: usize = self.retained_hello.iter().map(Buf::memory).sum();
-            let max_bytes = self.engine.config().max_queue_rx_bytes();
-            if self.retained_hello.len() >= MAX_RETAINED_CLIENT_HELLO
-                || retained_bytes + packet.len() > max_bytes
-            {
-                return Err(Error::TooManyClientHelloFragments);
-            }
-            self.retained_hello.push_back(packet.to_buf());
+            self.retain_hello(packet);
         }
 
         match self
@@ -301,6 +293,27 @@ impl Server {
         }
 
         Ok(())
+    }
+
+    /// Keep a packet for a fallback to DTLS 1.2, within the limits on them.
+    ///
+    /// Anyone can send these, so the oldest make way: the ClientHello that leads
+    /// to the fallback is among the last ones.
+    fn retain_hello(&mut self, packet: &[u8]) {
+        let max_bytes = self.engine.config().max_queue_rx_bytes();
+        let packet = packet.to_buf();
+        if packet.memory() > max_bytes {
+            debug!("Not keeping a packet of {} bytes", packet.len());
+            return;
+        }
+        self.retained_hello.push_back(packet);
+
+        let retained_bytes = |hello: &VecDeque<Buf>| hello.iter().map(Buf::memory).sum::<usize>();
+        while self.retained_hello.len() > MAX_RETAINED_CLIENT_HELLO
+            || retained_bytes(&self.retained_hello) > max_bytes
+        {
+            self.retained_hello.pop_front();
+        }
     }
 
     pub fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Output<'a> {

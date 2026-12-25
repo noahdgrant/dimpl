@@ -48,6 +48,8 @@ pub enum Error {
     ConnectionClosed,
     /// If we are in auto-sense mode for a server and we received too
     /// many client hello fragments that haven't made a packet.
+    ///
+    /// No longer returned: the oldest fragments make way for new ones.
     TooManyClientHelloFragments,
     /// The DTLS 1.3 server received a ClientHello that does not offer
     /// DTLS 1.3 in `supported_versions`. In auto-sense mode the caller
