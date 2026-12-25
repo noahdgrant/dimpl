@@ -38,7 +38,7 @@ pub use extensions::SupportedGroupsExtension;
 pub use extensions::UseSrtpExtension;
 pub use extensions::use_srtp::{SrtpProfileId, SrtpProfileVec};
 pub use finished::Finished;
-pub use handshake::{Body, Handshake, Header, MessageType};
+pub use handshake::{Body, Handshake, HandshakeFragment, Header, MessageType};
 pub use hello_verify::HelloVerifyRequest;
 pub use id::{Cookie, SessionId};
 pub use named_group::CurveType;

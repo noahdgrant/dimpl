@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -8,18 +9,19 @@ use nom::error::ErrorKind;
 
 use crate::buffer::{Buf, TmpBuf};
 use crate::crypto::{Aad, Nonce};
-use crate::dtls12::message::{ContentType, DTLSRecord, Dtls12CipherSuite, Handshake, Sequence};
+use crate::dtls12::message::{ContentType, DTLSRecord, Handshake, HandshakeFragment, Sequence};
 use crate::{Error, InternalError};
 
 /// Records in one datagram that may fail decryption before the rest of the
 /// datagram is discarded unread. Bounds the work a forged datagram can cause.
 const MAX_DECRYPT_FAILURES: usize = 4;
 
+/// Handshake fragments read from one record. The rest is discarded.
+const MAX_HANDSHAKES: usize = 8;
+
 /// Holds both the UDP packet and the parsed result of that packet.
 pub struct Incoming {
-    // Box is here to reduce the size of the Incoming struct
-    // to be passed in register instead of using memmove.
-    records: Box<Records>,
+    records: Records,
 }
 
 impl Incoming {
@@ -34,7 +36,7 @@ impl Incoming {
     }
 
     pub fn into_records(self) -> impl Iterator<Item = Record> {
-        self.records.records.into_iter()
+        self.records.records.into_vec().into_iter()
     }
 }
 
@@ -43,55 +45,50 @@ impl Incoming {
     ///
     /// * `packet` is the data from the UDP socket.
     /// * `decrypt` provides the decryption operations for encrypted records.
-    /// * `cs` is the negotiated cipher suite, if any.
     ///
     /// Will surface parser errors.
     pub fn parse_packet(
         packet: &[u8],
         decrypt: &mut dyn RecordHandler,
-        cs: Option<Dtls12CipherSuite>,
     ) -> Result<Option<Self>, InternalError> {
-        Self::parse_with_failures(packet, decrypt, cs, &mut 0)
+        Self::parse_with_failures(packet, decrypt, &mut 0)
     }
 
     /// Buffered records from one datagram share the count across parse calls.
     pub fn parse_with_failures(
         packet: &[u8],
         decrypt: &mut dyn RecordHandler,
-        cs: Option<Dtls12CipherSuite>,
         decrypt_failures: &mut usize,
     ) -> Result<Option<Self>, InternalError> {
         // Parse records directly from packet, copying each record ONCE into its own buffer
-        let records = Records::parse(packet, decrypt, cs, decrypt_failures)?;
+        let records = Records::parse(packet, decrypt, decrypt_failures)?;
 
-        // We need at least one Record to be valid. For replayed frames, we discard
-        // the records, hence this might be None
-        if records.records.is_empty() {
-            return Ok(None);
-        }
+        Ok(Self::from_records(records))
+    }
 
-        let records = Box::new(records);
-
-        Ok(Some(Incoming { records }))
+    /// Returns `None` without records: for replayed frames, we discard them.
+    fn from_records(records: Records) -> Option<Self> {
+        (!records.is_empty()).then_some(Incoming { records })
     }
 }
 
 /// A number of records parsed from a single UDP packet.
+///
+/// Holds no more than what arrived. Before the handshake has keys anyone can
+/// queue records, so unused room would be memory that a small datagram takes.
 #[derive(Debug)]
 pub struct Records {
-    pub records: ArrayVec<Record, 8>,
+    pub records: Box<[Record]>,
 }
 
 impl Records {
     pub fn parse(
         packet: &[u8],
         decrypt: &mut dyn RecordHandler,
-        cs: Option<Dtls12CipherSuite>,
         decrypt_failures: &mut usize,
     ) -> Result<Records, InternalError> {
         let mut parsed_records: ArrayVec<Record, 8> = ArrayVec::new();
-        let result =
-            Self::parse_records(packet, decrypt, cs, decrypt_failures, &mut parsed_records);
+        let result = Self::parse_records(packet, decrypt, decrypt_failures, &mut parsed_records);
         if let Err(error) = result {
             for record in parsed_records {
                 decrypt.push_buffer(record.into_buffer());
@@ -99,22 +96,19 @@ impl Records {
             return Err(error);
         }
 
-        let mut records = ArrayVec::new();
+        let mut records = Vec::with_capacity(parsed_records.len());
         for record in parsed_records {
             if let Some(record) = decrypt.classify_record(record)? {
-                records
-                    .try_push(record)
-                    .expect("filtered records cannot exceed parsed records");
+                records.push(record);
             }
         }
 
-        Ok(Records { records })
+        Ok(records.into())
     }
 
     fn parse_records(
         mut packet: &[u8],
         decrypt: &mut dyn RecordHandler,
-        cs: Option<Dtls12CipherSuite>,
         decrypt_failures: &mut usize,
         parsed_records: &mut ArrayVec<Record, 8>,
     ) -> Result<(), InternalError> {
@@ -139,7 +133,7 @@ impl Records {
 
             // This is the ONLY copy: packet -> record buffer
             let record_slice = &packet[..record_end];
-            let record = Record::parse(record_slice, decrypt, cs, decrypt_failures)?;
+            let record = Record::parse(record_slice, decrypt, decrypt_failures)?;
             if let Some(record) = record {
                 if let Err(error) = parsed_records.try_push(record) {
                     decrypt.push_buffer(error.element().into_buffer());
@@ -216,6 +210,14 @@ impl Records {
     }
 }
 
+impl From<Vec<Record>> for Records {
+    fn from(records: Vec<Record>) -> Self {
+        Records {
+            records: records.into_boxed_slice(),
+        }
+    }
+}
+
 impl Deref for Records {
     type Target = [Record];
 
@@ -237,14 +239,13 @@ impl Record {
     pub fn parse(
         record_slice: &[u8],
         decrypt: &mut dyn RecordHandler,
-        cs: Option<Dtls12CipherSuite>,
         decrypt_failures: &mut usize,
     ) -> Result<Option<Record>, InternalError> {
         // ONLY COPY: UDP packet slice -> pooled buffer
         let mut buffer = decrypt.pop_buffer();
         buffer.extend_from_slice(record_slice);
 
-        match Self::parse_buffer(&mut buffer, decrypt, cs, decrypt_failures) {
+        match Self::parse_buffer(&mut buffer, decrypt, decrypt_failures) {
             Ok(Some(parsed)) => Ok(Some(Record { buffer, parsed })),
             result => {
                 decrypt.push_buffer(buffer);
@@ -256,10 +257,9 @@ impl Record {
     fn parse_buffer(
         buffer: &mut Buf,
         decrypt: &mut dyn RecordHandler,
-        cs: Option<Dtls12CipherSuite>,
         decrypt_failures: &mut usize,
     ) -> Result<Option<Box<ParsedRecord>>, InternalError> {
-        let parsed = match ParsedRecord::parse(buffer, cs, 0, false) {
+        let parsed = match ParsedRecord::parse(buffer, 0, false) {
             Ok(p) => p,
             Err(e) => {
                 // RFC 6347 §4.1.2.7: Invalid records SHOULD be silently discarded.
@@ -338,7 +338,7 @@ impl Record {
         buffer[11] = (new_len >> 8) as u8;
         buffer[12] = new_len as u8;
 
-        let parsed = ParsedRecord::parse(buffer, cs, explicit_nonce_len, true)?;
+        let parsed = ParsedRecord::parse(buffer, explicit_nonce_len, true)?;
         let parsed = Box::new(parsed);
 
         Ok(Some(parsed))
@@ -348,11 +348,11 @@ impl Record {
         &self.parsed.record
     }
 
-    pub fn handshakes(&self) -> &[Handshake] {
+    pub fn handshakes(&self) -> &[HandshakeFragment] {
         &self.parsed.handshakes
     }
 
-    pub fn first_handshake(&self) -> Option<&Handshake> {
+    pub fn first_handshake(&self) -> Option<&HandshakeFragment> {
         self.parsed.handshakes.first()
     }
 
@@ -382,14 +382,13 @@ impl Record {
 
 pub struct ParsedRecord {
     record: DTLSRecord,
-    handshakes: ArrayVec<Handshake, 8>,
+    handshakes: Vec<HandshakeFragment>,
     handled: AtomicBool,
 }
 
 impl ParsedRecord {
     pub fn parse(
         input: &[u8],
-        cipher_suite: Option<Dtls12CipherSuite>,
         offset: usize,
         authenticated: bool,
     ) -> Result<ParsedRecord, InternalError> {
@@ -400,9 +399,9 @@ impl ParsedRecord {
             && (record.sequence.epoch == 0 || authenticated)
         {
             let fragment_offset = record.fragment_range.start;
-            parse_handshakes(record.fragment(input), fragment_offset, cipher_suite)
+            parse_handshakes(record.fragment(input), fragment_offset)
         } else {
-            ArrayVec::new()
+            Vec::new()
         };
 
         Ok(ParsedRecord {
@@ -443,15 +442,10 @@ pub trait RecordHandler {
     fn note_decrypted_record(&mut self, _content_type: ContentType) {}
 }
 
-fn parse_handshakes(
-    mut input: &[u8],
-    mut base_offset: usize,
-    cipher_suite: Option<Dtls12CipherSuite>,
-) -> ArrayVec<Handshake, 8> {
-    let mut handshakes = ArrayVec::new();
+fn parse_handshakes(mut input: &[u8], mut base_offset: usize) -> Vec<HandshakeFragment> {
+    let mut handshakes = ArrayVec::<HandshakeFragment, MAX_HANDSHAKES>::new();
     while !input.is_empty() {
-        if let Ok((remaining, handshake)) = Handshake::parse(input, base_offset, cipher_suite, true)
-        {
+        if let Ok((remaining, handshake)) = HandshakeFragment::parse(input, base_offset) {
             let len = input.len() - remaining.len();
             base_offset += len;
             input = remaining;
@@ -462,7 +456,8 @@ fn parse_handshakes(
             break;
         }
     }
-    handshakes
+    // Counted first, so that the queue holds no unused room.
+    handshakes.into_iter().collect()
 }
 
 impl fmt::Debug for Incoming {
@@ -704,7 +699,7 @@ mod tests {
             }
 
             let mut handler = TestHandler::default();
-            let error = Incoming::parse_packet(&packet, &mut handler, None)
+            let error = Incoming::parse_packet(&packet, &mut handler)
                 .expect_err("unordered datagrams produce an internal parse error");
             assert!(error.into_public_error().is_none());
             assert_eq!(handler.classify_calls, 0);
@@ -721,7 +716,7 @@ mod tests {
         handshakes.extend_from_slice(&build_handshake(0, 0, &[0; 4]));
         let packet = build_record(ContentType::Handshake, 0, 0, &handshakes);
         let mut handler = TestHandler::default();
-        let error = Incoming::parse_packet(&packet, &mut handler, None)
+        let error = Incoming::parse_packet(&packet, &mut handler)
             .expect_err("unordered datagrams produce an internal parse error");
         assert!(error.into_public_error().is_none());
         assert_eq!(handler.classify_calls, 0);
@@ -744,7 +739,7 @@ mod tests {
             ));
         }
         let mut handler = TestHandler::default();
-        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+        let incoming = Incoming::parse_packet(&packet, &mut handler)
             .expect("parse ordered fragments")
             .expect("ordered fragments must remain available");
         assert_eq!(incoming.records().len(), 3);
@@ -762,7 +757,7 @@ mod tests {
         );
         for packet in [[finished, ccs.clone()].concat(), [ccs, handshake].concat()] {
             let mut handler = TestHandler::default();
-            let error = Incoming::parse_packet(&packet, &mut handler, None)
+            let error = Incoming::parse_packet(&packet, &mut handler)
                 .expect_err("unordered datagrams produce an internal parse error");
             assert!(error.into_public_error().is_none());
             assert_eq!(handler.classify_calls, 0);
@@ -782,7 +777,7 @@ mod tests {
         ));
 
         let mut handler = TestHandler::default();
-        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+        let incoming = Incoming::parse_packet(&packet, &mut handler)
             .unwrap()
             .expect("application data record should remain");
 
@@ -806,7 +801,7 @@ mod tests {
 
         let packet = build_record(ContentType::ApplicationData, 1, 1, &[0x11; 1500]);
         for _ in 0..10_000 {
-            let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+            let incoming = Incoming::parse_packet(&packet, &mut handler)
                 .expect("parse application data")
                 .expect("packet contains a record");
             assert_eq!(incoming.first().buffer().as_ptr(), allocation);
@@ -826,7 +821,7 @@ mod tests {
         handler.push_buffer(buffer);
 
         let packet = build_record(ContentType::ApplicationData, 0, 1, &[0x11; 1500]);
-        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+        let incoming = Incoming::parse_packet(&packet, &mut handler)
             .expect("invalid plaintext application data is discarded");
         assert!(incoming.is_none());
         let reused = handler.pop_buffer();
@@ -840,7 +835,7 @@ mod tests {
         let mut packet = build_record(ContentType::ApplicationData, 1, 1, &[0x11; 1500]);
         packet.push(0xFF);
 
-        assert!(Incoming::parse_packet(&packet, &mut handler, None).is_err());
+        assert!(Incoming::parse_packet(&packet, &mut handler).is_err());
         assert_eq!(handler.classify_calls, 0);
         assert_eq!(
             handler.buffers_returned, handler.buffers_acquired,
@@ -861,7 +856,7 @@ mod tests {
             ));
         }
 
-        assert!(Incoming::parse_packet(&packet, &mut handler, None).is_err());
+        assert!(Incoming::parse_packet(&packet, &mut handler).is_err());
         assert_eq!(handler.classify_calls, 0);
         assert_eq!(
             handler.buffers_returned, handler.buffers_acquired,
@@ -878,7 +873,7 @@ mod tests {
         }
 
         let mut handler = ForgedRecordHandler::default();
-        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+        let incoming = Incoming::parse_packet(&packet, &mut handler)
             .expect("forged records are discarded silently");
         assert!(incoming.is_none());
         assert_eq!(handler.decrypt_calls, MAX_DECRYPT_FAILURES);
@@ -906,7 +901,7 @@ mod tests {
         }
 
         let mut handler = ForgedRecordHandler::default();
-        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+        let incoming = Incoming::parse_packet(&packet, &mut handler)
             .expect("forged records are discarded silently")
             .expect("the authenticated records remain");
         let kept: Vec<u64> = incoming

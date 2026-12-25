@@ -1,6 +1,5 @@
 use alloc::vec::Vec;
 use core::mem;
-use core::sync::atomic::AtomicBool;
 
 use super::queue::{QueueRx, QueueTx};
 use crate::Instant;
@@ -239,8 +238,7 @@ impl Engine {
 
     /// Queue a datagram and report whether it contains the first ClientHello fragment.
     pub fn parse_packet(&mut self, packet: &[u8]) -> Result<bool, InternalError> {
-        let cs = self.cipher_suite;
-        let incoming = Incoming::parse_packet(packet, self, cs)?;
+        let incoming = Incoming::parse_packet(packet, self)?;
         if let Some(incoming) = incoming {
             // A reordered protected flight can be retransmitted once keys are ready.
             // A coalesced flight starts with its plaintext key-establishing records.
@@ -982,7 +980,6 @@ impl Engine {
             let handshake = Handshake {
                 header: handshake_header,
                 body: Body::Fragment(0..body_buffer.len()),
-                handled: AtomicBool::new(false),
             };
             // Serialize with body_buffer as source
             handshake.serialize(&body_buffer, &mut buffer_full);
@@ -1059,7 +1056,6 @@ impl Engine {
                     fragment_length: chunk_len as u32,
                 },
                 body: Body::Fragment(frag_range),
-                handled: AtomicBool::new(false),
             };
 
             // Emit the record; packing into current datagram happens inside create_record
@@ -1243,11 +1239,10 @@ impl Engine {
         for incoming in all {
             let unhandled = incoming.into_records().filter(|r| !r.is_handled());
             let mut failures = 0;
-            let cs = self.cipher_suite;
 
             for record in unhandled {
                 let buf = record.into_buffer();
-                let parsed = Incoming::parse_with_failures(&buf, self, cs, &mut failures);
+                let parsed = Incoming::parse_with_failures(&buf, self, &mut failures);
                 self.buffers_free.push(buf);
                 if let Some(incoming) = parsed? {
                     self.insert_incoming(incoming)?;

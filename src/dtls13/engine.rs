@@ -1,7 +1,6 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem;
-use core::sync::atomic::AtomicBool;
 use core::time::Duration;
 
 use arrayvec::ArrayVec;
@@ -372,8 +371,7 @@ impl Engine {
 
     /// Queue a datagram and report whether it contains the first ClientHello fragment.
     pub fn parse_packet(&mut self, packet: &[u8]) -> Result<bool, InternalError> {
-        let cs = self.cipher_suite;
-        let incoming = Incoming::parse_packet(packet, self, cs)?;
+        let incoming = Incoming::parse_packet(packet, self)?;
         if let Some(incoming) = incoming {
             // A reordered protected flight can be retransmitted once keys are ready.
             // A coalesced flight starts with its plaintext key-establishing records.
@@ -556,17 +554,18 @@ impl Engine {
     }
 
     /// Remove already processed handshakes, or return `None` if nothing else is left.
-    fn discard_processed_handshakes(&mut self, mut incoming: Incoming) -> Option<Incoming> {
-        for mut record in mem::take(incoming.records_mut()) {
+    fn discard_processed_handshakes(&mut self, incoming: Incoming) -> Option<Incoming> {
+        let mut fresh = Vec::new();
+        for mut record in incoming.into_records() {
             record.retain_handshakes(|h| h.header.message_seq >= self.peer_handshake_seq_no);
             let is_handshake = record.record().content_type == ContentType::Handshake;
             if is_handshake && record.handshakes().is_empty() {
                 self.push_buffer(record.into_buffer());
             } else {
-                incoming.records_mut().push(record);
+                fresh.push(record);
             }
         }
-        (!incoming.records().is_empty()).then_some(incoming)
+        Incoming::from_records(fresh.into())
     }
 
     /// Whether the queue has room for another entry.
@@ -1334,7 +1333,6 @@ impl Engine {
                     fragment_length: chunk_len as u32,
                 },
                 body: Body::Fragment(frag_range),
-                handled: AtomicBool::new(false),
             };
 
             if epoch == 0 {
@@ -2297,11 +2295,10 @@ impl Engine {
         for incoming in all {
             let unhandled = incoming.into_records().filter(|r| !r.is_handled());
             let mut failures = 0;
-            let cs = self.cipher_suite;
 
             for record in unhandled {
                 let buf = record.into_buffer();
-                let parsed = Incoming::parse_with_failures(&buf, self, cs, &mut failures);
+                let parsed = Incoming::parse_with_failures(&buf, self, &mut failures);
                 self.buffers_free.push(buf);
                 if let Some(incoming) = parsed? {
                     self.insert_incoming(incoming)?;
@@ -3051,7 +3048,6 @@ mod tests {
         Incoming::parse_packet(
             &encrypted_key_update_record(seq),
             &mut PassthroughRecordHandler::default(),
-            Some(Dtls13CipherSuite::AES_128_GCM_SHA256),
         )
         .expect("parse key update packet")
         .expect("packet contains a record")
@@ -3060,13 +3056,9 @@ mod tests {
     fn parsed_key_update_with_app_data(key_update_seq: u16, app_seq: u16) -> Incoming {
         let mut packet = encrypted_key_update_record(key_update_seq);
         packet.extend_from_slice(&encrypted_application_data_record(app_seq, b"app-data"));
-        Incoming::parse_packet(
-            &packet,
-            &mut PassthroughRecordHandler::default(),
-            Some(Dtls13CipherSuite::AES_128_GCM_SHA256),
-        )
-        .expect("parse coalesced packet")
-        .expect("packet contains records")
+        Incoming::parse_packet(&packet, &mut PassthroughRecordHandler::default())
+            .expect("parse coalesced packet")
+            .expect("packet contains records")
     }
 
     /// Issue 2: Epoch-0 sequence number must have an overflow guard.
@@ -3316,8 +3308,7 @@ mod tests {
         packet.extend_from_slice(&valid);
 
         // Model the protected records left in one datagram after consuming ServerHello.
-        let incoming =
-            Incoming::parse_packet(&packet, &mut engine, None)?.expect("buffered records");
+        let incoming = Incoming::parse_packet(&packet, &mut engine)?.expect("buffered records");
         assert_eq!(incoming.records().len(), 5);
         engine.queue_rx.push_back(incoming);
         engine.enable_peer_encryption()?;

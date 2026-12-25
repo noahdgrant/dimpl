@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -6,27 +7,24 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use arrayvec::ArrayVec;
 
 use crate::buffer::{Buf, TmpBuf};
-use crate::dtls13::message::{ContentType, Dtls13CipherSuite, Dtls13Record, Handshake, Sequence};
+use crate::dtls13::message::{ContentType, Dtls13Record, HandshakeFragment, Sequence};
 use crate::{Error, InternalError};
 
 /// Records in one datagram that may fail decryption before the rest of the
 /// datagram is discarded unread. Bounds the work a forged datagram can cause.
 const MAX_DECRYPT_FAILURES: usize = 4;
 
+/// Handshake fragments read from one record. The rest is discarded.
+const MAX_HANDSHAKES: usize = 8;
+
 /// Holds both the UDP packet and the parsed result of that packet.
 pub struct Incoming {
-    // Box is here to reduce the size of the Incoming struct
-    // to be passed in register instead of using memmove.
-    records: Box<Records>,
+    records: Records,
 }
 
 impl Incoming {
     pub fn records(&self) -> &Records {
         &self.records
-    }
-
-    pub fn records_mut(&mut self) -> &mut ArrayVec<Record, 16> {
-        &mut self.records.records
     }
 
     pub fn first(&self) -> &Record {
@@ -36,7 +34,7 @@ impl Incoming {
     }
 
     pub fn into_records(self) -> impl Iterator<Item = Record> {
-        self.records.records.into_iter()
+        self.records.records.into_vec().into_iter()
     }
 }
 
@@ -45,55 +43,50 @@ impl Incoming {
     ///
     /// * `packet` is the data from the UDP socket.
     /// * `decrypt` provides the decryption operations for encrypted records.
-    /// * `cs` is the negotiated cipher suite, if any.
     ///
     /// Will surface parser errors.
     pub fn parse_packet(
         packet: &[u8],
         decrypt: &mut dyn RecordHandler,
-        cs: Option<Dtls13CipherSuite>,
     ) -> Result<Option<Self>, InternalError> {
-        Self::parse_with_failures(packet, decrypt, cs, &mut 0)
+        Self::parse_with_failures(packet, decrypt, &mut 0)
     }
 
     /// Buffered records from one datagram share the count across parse calls.
     pub fn parse_with_failures(
         packet: &[u8],
         decrypt: &mut dyn RecordHandler,
-        cs: Option<Dtls13CipherSuite>,
         decrypt_failures: &mut usize,
     ) -> Result<Option<Self>, InternalError> {
         // Parse records directly from packet, copying each record ONCE into its own buffer
-        let records = Records::parse(packet, decrypt, cs, decrypt_failures)?;
+        let records = Records::parse(packet, decrypt, decrypt_failures)?;
 
-        // We need at least one Record to be valid. For replayed frames, we discard
-        // the records, hence this might be None
-        if records.records.is_empty() {
-            return Ok(None);
-        }
+        Ok(Self::from_records(records))
+    }
 
-        let records = Box::new(records);
-
-        Ok(Some(Incoming { records }))
+    /// Returns `None` without records: for replayed frames, we discard them.
+    pub fn from_records(records: Records) -> Option<Self> {
+        (!records.is_empty()).then_some(Incoming { records })
     }
 }
 
 /// A number of records parsed from a single UDP packet.
+///
+/// Holds no more than what arrived. Before the handshake has keys anyone can
+/// queue records, so unused room would be memory that a small datagram takes.
 #[derive(Debug)]
 pub struct Records {
-    pub records: ArrayVec<Record, 16>,
+    pub records: Box<[Record]>,
 }
 
 impl Records {
     pub fn parse(
         packet: &[u8],
         decrypt: &mut dyn RecordHandler,
-        cs: Option<Dtls13CipherSuite>,
         decrypt_failures: &mut usize,
     ) -> Result<Records, InternalError> {
         let mut parsed_records: ArrayVec<Record, 16> = ArrayVec::new();
-        let result =
-            Self::parse_records(packet, decrypt, cs, decrypt_failures, &mut parsed_records);
+        let result = Self::parse_records(packet, decrypt, decrypt_failures, &mut parsed_records);
         if let Err(error) = result {
             for record in parsed_records {
                 decrypt.push_buffer(record.into_buffer());
@@ -101,22 +94,19 @@ impl Records {
             return Err(error);
         }
 
-        let mut records = ArrayVec::new();
+        let mut records = Vec::with_capacity(parsed_records.len());
         for record in parsed_records {
             if let Some(record) = decrypt.classify_record(record)? {
-                records
-                    .try_push(record)
-                    .expect("filtered records cannot exceed parsed records");
+                records.push(record);
             }
         }
 
-        Ok(Records { records })
+        Ok(records.into())
     }
 
     fn parse_records(
         mut packet: &[u8],
         decrypt: &mut dyn RecordHandler,
-        cs: Option<Dtls13CipherSuite>,
         decrypt_failures: &mut usize,
         parsed_records: &mut ArrayVec<Record, 16>,
     ) -> Result<(), InternalError> {
@@ -181,7 +171,7 @@ impl Records {
 
             // This is the ONLY copy: packet -> record buffer
             let record_slice = &packet[..record_end];
-            let record = Record::parse(record_slice, decrypt, cs, decrypt_failures)?;
+            let record = Record::parse(record_slice, decrypt, decrypt_failures)?;
             if let Some(record) = record {
                 if let Err(error) = parsed_records.try_push(record) {
                     decrypt.push_buffer(error.element().into_buffer());
@@ -195,6 +185,14 @@ impl Records {
         }
 
         Ok(())
+    }
+}
+
+impl From<Vec<Record>> for Records {
+    fn from(records: Vec<Record>) -> Self {
+        Records {
+            records: records.into_boxed_slice(),
+        }
     }
 }
 
@@ -219,14 +217,13 @@ impl Record {
     pub fn parse(
         record_slice: &[u8],
         decrypt: &mut dyn RecordHandler,
-        cs: Option<Dtls13CipherSuite>,
         decrypt_failures: &mut usize,
     ) -> Result<Option<Record>, InternalError> {
         // ONLY COPY: UDP packet slice -> pooled buffer
         let mut buffer = decrypt.pop_buffer();
         buffer.extend_from_slice(record_slice);
 
-        match Self::parse_buffer(&mut buffer, decrypt, cs, decrypt_failures) {
+        match Self::parse_buffer(&mut buffer, decrypt, decrypt_failures) {
             Ok(Some(parsed)) => Ok(Some(Record { buffer, parsed })),
             result => {
                 decrypt.push_buffer(buffer);
@@ -238,7 +235,6 @@ impl Record {
     fn parse_buffer(
         buffer: &mut Buf,
         decrypt: &mut dyn RecordHandler,
-        cs: Option<Dtls13CipherSuite>,
         decrypt_failures: &mut usize,
     ) -> Result<Option<Box<ParsedRecord>>, InternalError> {
         let is_ciphertext = Dtls13Record::is_ciphertext_header(buffer[0]);
@@ -276,7 +272,7 @@ impl Record {
             }
         }
 
-        let parsed = match ParsedRecord::parse(buffer, cs) {
+        let parsed = match ParsedRecord::parse(buffer) {
             Ok(p) => p,
             Err(e) => {
                 trace!("Discarding record: parse failed: {}", e);
@@ -366,7 +362,6 @@ impl Record {
                 fragment_range: header_end..(header_end + content_len),
             },
             buffer,
-            cs,
         );
         let parsed = Box::new(parsed);
 
@@ -377,15 +372,15 @@ impl Record {
         &self.parsed.record
     }
 
-    pub fn handshakes(&self) -> &[Handshake] {
+    pub fn handshakes(&self) -> &[HandshakeFragment] {
         &self.parsed.handshakes
     }
 
-    pub fn retain_handshakes(&mut self, mut keep: impl FnMut(&Handshake) -> bool) {
+    pub fn retain_handshakes(&mut self, mut keep: impl FnMut(&HandshakeFragment) -> bool) {
         self.parsed.handshakes.retain(|handshake| keep(handshake));
     }
 
-    pub fn first_handshake(&self) -> Option<&Handshake> {
+    pub fn first_handshake(&self) -> Option<&HandshakeFragment> {
         self.parsed.handshakes.first()
     }
 
@@ -415,22 +410,19 @@ impl Record {
 
 pub struct ParsedRecord {
     record: Dtls13Record,
-    handshakes: ArrayVec<Handshake, 8>,
+    handshakes: Vec<HandshakeFragment>,
     handled: AtomicBool,
 }
 
 impl ParsedRecord {
-    pub fn parse(
-        input: &[u8],
-        cipher_suite: Option<Dtls13CipherSuite>,
-    ) -> Result<ParsedRecord, InternalError> {
+    pub fn parse(input: &[u8]) -> Result<ParsedRecord, InternalError> {
         let (_, record) = Dtls13Record::parse(input, 0)?;
 
         let handshakes = if record.content_type == ContentType::Handshake {
             let fragment_offset = record.fragment_range.start;
-            parse_handshakes(record.fragment(input), fragment_offset, cipher_suite)
+            parse_handshakes(record.fragment(input), fragment_offset)
         } else {
-            ArrayVec::new()
+            Vec::new()
         };
 
         Ok(ParsedRecord {
@@ -441,16 +433,12 @@ impl ParsedRecord {
     }
 
     /// Build a ParsedRecord from an already-constructed record (after decryption).
-    pub fn parse_decrypted(
-        record: Dtls13Record,
-        input: &[u8],
-        cipher_suite: Option<Dtls13CipherSuite>,
-    ) -> ParsedRecord {
+    pub fn parse_decrypted(record: Dtls13Record, input: &[u8]) -> ParsedRecord {
         let handshakes = if record.content_type == ContentType::Handshake {
             let fragment_offset = record.fragment_range.start;
-            parse_handshakes(record.fragment(input), fragment_offset, cipher_suite)
+            parse_handshakes(record.fragment(input), fragment_offset)
         } else {
-            ArrayVec::new()
+            Vec::new()
         };
 
         ParsedRecord {
@@ -505,15 +493,10 @@ pub trait RecordHandler {
     );
 }
 
-fn parse_handshakes(
-    mut input: &[u8],
-    mut base_offset: usize,
-    cipher_suite: Option<Dtls13CipherSuite>,
-) -> ArrayVec<Handshake, 8> {
-    let mut handshakes = ArrayVec::new();
+fn parse_handshakes(mut input: &[u8], mut base_offset: usize) -> Vec<HandshakeFragment> {
+    let mut handshakes = ArrayVec::<HandshakeFragment, MAX_HANDSHAKES>::new();
     while !input.is_empty() {
-        if let Ok((remaining, handshake)) = Handshake::parse(input, base_offset, cipher_suite, true)
-        {
+        if let Ok((remaining, handshake)) = HandshakeFragment::parse(input, base_offset) {
             let len = input.len() - remaining.len();
             base_offset += len;
             input = remaining;
@@ -524,7 +507,8 @@ fn parse_handshakes(
             break;
         }
     }
-    handshakes
+    // Counted first, so that the queue holds no unused room.
+    handshakes.into_iter().collect()
 }
 
 /// Recover the inner content type from a decrypted DTLSInnerPlaintext.
@@ -790,7 +774,7 @@ mod tests {
         packet.extend_from_slice(&build_ciphertext_record(2, 2, &[0x11, 0x22, 0x33]));
 
         let mut handler = TestHandler::default();
-        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+        let incoming = Incoming::parse_packet(&packet, &mut handler)
             .unwrap()
             .expect("ciphertext application data record should remain");
 
@@ -814,7 +798,7 @@ mod tests {
 
         let packet = build_ciphertext_record(2, 1, &[0x11; 1500]);
         for _ in 0..10_000 {
-            let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+            let incoming = Incoming::parse_packet(&packet, &mut handler)
                 .expect("parse application data")
                 .expect("packet contains a record");
             assert_eq!(incoming.first().buffer().as_ptr(), allocation);
@@ -834,7 +818,7 @@ mod tests {
         handler.push_buffer(buffer);
 
         let packet = build_plaintext_record(ContentType::ApplicationData, 1, &[0x11; 1500]);
-        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+        let incoming = Incoming::parse_packet(&packet, &mut handler)
             .expect("invalid plaintext application data is discarded");
         assert!(incoming.is_none());
         let reused = handler.pop_buffer();
@@ -848,7 +832,7 @@ mod tests {
         let mut packet = build_ciphertext_record(2, 1, &[0x11; 1500]);
         packet.push(0xFF);
 
-        assert!(Incoming::parse_packet(&packet, &mut handler, None).is_err());
+        assert!(Incoming::parse_packet(&packet, &mut handler).is_err());
         assert_eq!(handler.classify_calls, 0);
         assert_eq!(
             handler.buffers_returned, handler.buffers_acquired,
@@ -864,7 +848,7 @@ mod tests {
             packet.extend_from_slice(&build_ciphertext_record(2, sequence, &[0x11; 32]));
         }
 
-        assert!(Incoming::parse_packet(&packet, &mut handler, None).is_err());
+        assert!(Incoming::parse_packet(&packet, &mut handler).is_err());
         assert_eq!(handler.classify_calls, 0);
         assert_eq!(
             handler.buffers_returned, handler.buffers_acquired,
@@ -881,7 +865,7 @@ mod tests {
         }
 
         let mut handler = ForgedRecordHandler::default();
-        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+        let incoming = Incoming::parse_packet(&packet, &mut handler)
             .expect("forged records are discarded silently");
         assert!(incoming.is_none());
         assert_eq!(handler.decrypt_calls, MAX_DECRYPT_FAILURES);
@@ -909,7 +893,7 @@ mod tests {
         }
 
         let mut handler = ForgedRecordHandler::default();
-        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+        let incoming = Incoming::parse_packet(&packet, &mut handler)
             .expect("forged records are discarded silently")
             .expect("the authenticated records remain");
         let kept: Vec<u64> = incoming

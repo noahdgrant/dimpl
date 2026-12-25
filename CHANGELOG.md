@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Keep received handshake fragments without room for a parsed message
   * Accept a crypto provider without DTLS 1.3 cipher suites if it has a PSK suite
   * Remove unused signature feature
   * Support no_std with alloc; new default `std` feature, so `default-features = false` is no_std (breaking) #216

@@ -28,22 +28,11 @@ pub struct Header {
     pub fragment_length: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Handshake {
     pub header: Header,
     pub body: Body,
-    pub handled: AtomicBool,
 }
-
-impl PartialEq for Handshake {
-    fn eq(&self, other: &Self) -> bool {
-        self.header == other.header
-            && self.body == other.body
-            && self.handled.load(Ordering::Relaxed) == other.handled.load(Ordering::Relaxed)
-    }
-}
-
-impl Eq for Handshake {}
 
 impl Handshake {
     #[cfg(test)]
@@ -64,7 +53,6 @@ impl Handshake {
                 fragment_length,
             },
             body,
-            handled: AtomicBool::new(false),
         }
     }
 
@@ -87,55 +75,27 @@ impl Handshake {
         ))
     }
 
+    #[cfg(test)]
     pub fn parse(
         input: &[u8],
         base_offset: usize,
         c: Option<Dtls13CipherSuite>,
-        as_fragment: bool,
     ) -> IResult<&[u8], Handshake> {
         let original_input = input;
         let (input, header) = Self::parse_header(input)?;
 
-        let fragment_end = header.fragment_offset + header.fragment_length;
-        let fragment_out_of_bounds = fragment_end > header.length;
-        let empty_client_hello_fragment =
-            header.msg_type == MessageType::ClientHello && header.fragment_length == 0;
-
-        if fragment_out_of_bounds || empty_client_hello_fragment {
-            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
-        }
-
         let is_fragment = header.fragment_offset > 0 || header.fragment_length < header.length;
-
-        if !as_fragment && is_fragment {
+        if is_fragment {
             return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
         }
 
-        let (input, body) = if as_fragment {
-            let (input, fragment_slice) = take(header.fragment_length as usize)(input)?;
-            // Calculate range relative to original input
-            let relative_offset =
-                fragment_slice.as_ptr() as usize - original_input.as_ptr() as usize;
-            let start = base_offset + relative_offset;
-            let end = start + fragment_slice.len();
-            (input, Body::Fragment(start..end))
-        } else {
-            let (input, body_bytes) = take(header.length as usize)(input)?;
-            // Calculate base_offset for body parsing
-            let consumed = body_bytes.as_ptr() as usize - original_input.as_ptr() as usize;
-            let body_base_offset = base_offset + consumed;
-            let (_, body) = Body::parse(body_bytes, body_base_offset, header.msg_type, c)?;
-            (input, body)
-        };
+        let (input, body_bytes) = take(header.length as usize)(input)?;
+        // Calculate base_offset for body parsing
+        let consumed = body_bytes.as_ptr() as usize - original_input.as_ptr() as usize;
+        let body_base_offset = base_offset + consumed;
+        let (_, body) = Body::parse(body_bytes, body_base_offset, header.msg_type, c)?;
 
-        Ok((
-            input,
-            Handshake {
-                header,
-                body,
-                handled: AtomicBool::new(false),
-            },
-        ))
+        Ok((input, Handshake { header, body }))
     }
 
     pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {
@@ -149,7 +109,7 @@ impl Handshake {
 
     #[allow(private_interfaces)]
     pub fn defragment<'b>(
-        iter: impl Iterator<Item = (&'b Handshake, &'b [u8])>,
+        iter: impl Iterator<Item = (&'b HandshakeFragment, &'b [u8])>,
         buffer: &mut Buf,
         cipher_suite: Option<Dtls13CipherSuite>,
         transcript: Option<&mut Buf>,
@@ -158,7 +118,7 @@ impl Handshake {
     }
 
     pub(crate) fn defragment_allow_unknown_client_hello_suites<'b>(
-        iter: impl Iterator<Item = (&'b Handshake, &'b [u8])>,
+        iter: impl Iterator<Item = (&'b HandshakeFragment, &'b [u8])>,
         buffer: &mut Buf,
         cipher_suite: Option<Dtls13CipherSuite>,
         transcript: Option<&mut Buf>,
@@ -167,7 +127,7 @@ impl Handshake {
     }
 
     fn defragment_with_options<'b>(
-        mut iter: impl Iterator<Item = (&'b Handshake, &'b [u8])>,
+        mut iter: impl Iterator<Item = (&'b HandshakeFragment, &'b [u8])>,
         buffer: &mut Buf,
         cipher_suite: Option<Dtls13CipherSuite>,
         transcript: Option<&mut Buf>,
@@ -178,14 +138,11 @@ impl Handshake {
         // Invariant is upheld by the caller.
         let (first_handshake, first_buffer) = iter.next().unwrap();
 
-        let Body::Fragment(range) = &first_handshake.body else {
-            unreachable!("Non-Fragment body in defragment()")
-        };
-        let mut handled = ArrayVec::<&Handshake, MAX_DEFRAGMENT_HANDSHAKES>::new();
+        let mut handled = ArrayVec::<&HandshakeFragment, MAX_DEFRAGMENT_HANDSHAKES>::new();
         handled
             .try_push(first_handshake)
             .map_err(|_| crate::InternalError::too_many_records())?;
-        buffer.extend_from_slice(&first_buffer[range.clone()]);
+        buffer.extend_from_slice(first_handshake.body(first_buffer));
 
         let mut assembled_end =
             first_handshake.header.fragment_offset + first_handshake.header.fragment_length;
@@ -197,10 +154,6 @@ impl Handshake {
                 break;
             }
 
-            let Body::Fragment(range) = &handshake.body else {
-                unreachable!("Non-Fragment body in defragment()")
-            };
-
             handled
                 .try_push(handshake)
                 .map_err(|_| crate::InternalError::too_many_records())?;
@@ -210,7 +163,7 @@ impl Handshake {
             let frag_len = handshake.header.fragment_length as usize;
             let skip = (assembled_end as usize).saturating_sub(frag_start);
             if skip < frag_len {
-                buffer.extend_from_slice(&source_buf[range.start + skip..range.end]);
+                buffer.extend_from_slice(&handshake.body(source_buf)[skip..]);
             }
             let end = handshake.header.fragment_offset + handshake.header.fragment_length;
             if end > assembled_end {
@@ -289,11 +242,82 @@ impl Handshake {
                 fragment_length: first_handshake.header.length,
             },
             body,
-            handled: AtomicBool::new(false),
         };
 
         // Create a new Handshake with the merged body
         Ok(handshake)
+    }
+}
+
+/// A received piece of a handshake message, before reassembly.
+///
+/// Received pieces wait in the queue, where anyone can put them before the
+/// handshake has keys. So this has no room for a parsed [`Body`], which takes
+/// hundreds of bytes: the piece itself stays in the buffer of its record.
+#[derive(Debug)]
+pub struct HandshakeFragment {
+    pub header: Header,
+    /// Where the piece starts in the buffer of its record.
+    start: u32,
+    handled: AtomicBool,
+}
+
+impl HandshakeFragment {
+    #[cfg(test)]
+    pub fn new(
+        msg_type: MessageType,
+        length: u32,
+        message_seq: u16,
+        fragment_offset: u32,
+        fragment_length: u32,
+        start: usize,
+    ) -> Self {
+        HandshakeFragment {
+            header: Header {
+                msg_type,
+                length,
+                message_seq,
+                fragment_offset,
+                fragment_length,
+            },
+            start: start as u32,
+            handled: AtomicBool::new(false),
+        }
+    }
+
+    /// Parse the next piece in a record, where `base_offset` is the position
+    /// of `input` in the buffer of the record.
+    pub fn parse(input: &[u8], base_offset: usize) -> IResult<&[u8], HandshakeFragment> {
+        let original_input = input;
+        let (input, header) = Handshake::parse_header(input)?;
+
+        let fragment_end = header.fragment_offset + header.fragment_length;
+        let fragment_out_of_bounds = fragment_end > header.length;
+        let empty_client_hello_fragment =
+            header.msg_type == MessageType::ClientHello && header.fragment_length == 0;
+
+        if fragment_out_of_bounds || empty_client_hello_fragment {
+            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
+        }
+
+        let start = base_offset + (original_input.len() - input.len());
+        let (input, _) = take(header.fragment_length as usize)(input)?;
+
+        Ok((
+            input,
+            HandshakeFragment {
+                header,
+                // A record is at most 64 KiB, so this fits.
+                start: start as u32,
+                handled: AtomicBool::new(false),
+            },
+        ))
+    }
+
+    /// The piece of the message, where `source_buf` is the buffer of the record.
+    pub fn body<'a>(&self, source_buf: &'a [u8]) -> &'a [u8] {
+        let start = self.start as usize;
+        &source_buf[start..start + self.header.fragment_length as usize]
     }
 
     // These handshakes trigger a resend of the entire flight when detected as
@@ -323,7 +347,7 @@ impl Handshake {
     }
 }
 
-fn mark_handled(handled: ArrayVec<&Handshake, MAX_DEFRAGMENT_HANDSHAKES>) {
+fn mark_handled(handled: ArrayVec<&HandshakeFragment, MAX_DEFRAGMENT_HANDSHAKES>) {
     for handshake in handled {
         handshake.set_handled();
     }
@@ -611,22 +635,22 @@ mod tests {
             } else {
                 body.len()
             };
-            let mut fragments = vec![Handshake::new(
+            let mut fragments = vec![HandshakeFragment::new(
                 kind,
                 body.len() as u32,
                 0,
                 0,
                 split as u32,
-                Body::Fragment(0..split),
+                0,
             )];
             if fragmented {
-                fragments.push(Handshake::new(
+                fragments.push(HandshakeFragment::new(
                     kind,
                     body.len() as u32,
                     0,
                     split as u32,
                     (body.len() - split) as u32,
-                    Body::Fragment(split..body.len()),
+                    split,
                 ));
             }
             let mut buffer = Buf::new();
@@ -764,6 +788,12 @@ mod tests {
     }
 
     #[test]
+    fn queued_fragment_is_about_as_large_as_its_header() {
+        // The header takes 12 bytes on the wire.
+        assert!(std::mem::size_of::<HandshakeFragment>() <= 24);
+    }
+
+    #[test]
     fn message_type_newtype_shape() {
         assert_eq!(std::mem::size_of::<MessageType>(), 1);
         assert_eq!(MessageType::default().as_u8(), 0);
@@ -851,7 +881,7 @@ mod tests {
         assert_eq!(&*serialized, MESSAGE);
 
         // Parse and compare with original
-        let (rest, parsed) = Handshake::parse(&serialized, 0, None, false).unwrap();
+        let (rest, parsed) = Handshake::parse(&serialized, 0, None).unwrap();
         assert_eq!(parsed, handshake);
 
         assert!(rest.is_empty());
@@ -860,13 +890,13 @@ mod tests {
     #[test]
     fn key_update_body_rejects_trailing_bytes() {
         let source = [KeyUpdateRequest::UpdateRequested.as_u8(), 0];
-        let handshake = Handshake::new(
+        let handshake = HandshakeFragment::new(
             MessageType::KeyUpdate,
             source.len() as u32,
             0,
             0,
             source.len() as u32,
-            Body::Fragment(0..source.len()),
+            0,
         );
 
         let mut buffer = Buf::new();
@@ -933,22 +963,22 @@ mod tests {
                     } else {
                         body.len()
                     };
-                    let mut fragments = vec![Handshake::new(
+                    let mut fragments = vec![HandshakeFragment::new(
                         MessageType::ClientHello,
                         body.len() as u32,
                         0,
                         0,
                         split as u32,
-                        Body::Fragment(0..split),
+                        0,
                     )];
                     if fragmented {
-                        fragments.push(Handshake::new(
+                        fragments.push(HandshakeFragment::new(
                             MessageType::ClientHello,
                             body.len() as u32,
                             0,
                             split as u32,
                             (body.len() - split) as u32,
-                            Body::Fragment(split..body.len()),
+                            split,
                         ));
                     }
                     let mut buffer = Buf::new();
@@ -961,7 +991,7 @@ mod tests {
                         Some(&mut transcript),
                     );
                     assert_eq!(result.is_ok(), accepted, "extension {kind}");
-                    assert!(fragments.iter().all(Handshake::is_handled));
+                    assert!(fragments.iter().all(HandshakeFragment::is_handled));
                     if !accepted {
                         assert_eq!(&*transcript, b"prior transcript");
                     }
@@ -976,21 +1006,21 @@ mod tests {
         let mut source = body.to_vec();
         source.push(0);
 
-        let handshake = Handshake::new(
+        let handshake = HandshakeFragment::new(
             MessageType::ClientHello,
             body.len() as u32,
             0,
             0,
             body.len() as u32,
-            Body::Fragment(0..body.len()),
+            0,
         );
-        let decoy = Handshake::new(
+        let decoy = HandshakeFragment::new(
             MessageType::ClientHello,
             body.len() as u32 + 1,
             1,
             body.len() as u32,
             1,
-            Body::Fragment(body.len()..body.len() + 1),
+            body.len(),
         );
 
         let mut defragmented_buffer = Buf::new();
@@ -1011,13 +1041,13 @@ mod tests {
     #[test]
     fn known_body_rejects_trailing_bytes() {
         let source = [0, 0, 0];
-        let handshake = Handshake::new(
+        let handshake = HandshakeFragment::new(
             MessageType::EncryptedExtensions,
             source.len() as u32,
             0,
             0,
             source.len() as u32,
-            Body::Fragment(0..source.len()),
+            0,
         );
 
         let mut buffer = Buf::new();
@@ -1050,7 +1080,7 @@ mod tests {
             packet.extend_from_slice(&fragment_length.to_be_bytes()[1..]);
             packet.resize(packet.len() + fragment_length as usize, 0);
             assert_eq!(
-                Handshake::parse(&packet, 0, None, true).is_ok(),
+                HandshakeFragment::parse(&packet, 0).is_ok(),
                 valid,
                 "length={length}, offset={offset}, fragment_length={fragment_length}"
             );
