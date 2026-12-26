@@ -5,6 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use arrayvec::ArrayVec;
+use zeroize::Zeroizing;
 
 use crate::buffer::Buf;
 use crate::credentials::{CertificateType, CertificateTypes, Credentials, MAX_TYPES};
@@ -90,10 +91,11 @@ impl CertificateAuth {
             !certificate.certificate.is_empty(),
             "{role} certificate cannot be empty"
         );
+        let key_der = Zeroizing::new(certificate.private_key);
         let private_key = config
             .crypto_provider()
             .key_provider
-            .load_private_key(&certificate.private_key)
+            .load_private_key(&key_der)
             .unwrap_or_else(|e| panic!("Failed to parse {role} private key: {e:?}"));
         let identity = LoadedIdentity {
             certificate_type: CertificateType::X509,

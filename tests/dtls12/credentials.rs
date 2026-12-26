@@ -811,6 +811,24 @@ fn ossl_identity() -> (Identity, OsslDtlsCert) {
     (identity, cert)
 }
 
+#[test]
+fn private_keys_of_openssl_load_in_all_their_forms() {
+    let (identity, cert) = ossl_identity();
+    let ec_key = cert.pkey.ec_key().expect("EC key");
+    let config = Config::default();
+    let keys = config.crypto_provider().key_provider;
+    for form in [
+        cert.pkey.private_key_to_pkcs8(),
+        cert.pkey.private_key_to_pem_pkcs8(),
+        ec_key.private_key_to_der(),
+        ec_key.private_key_to_pem(),
+    ] {
+        let key = keys.load_private_key(&form.expect("encode"));
+        let public_key = key.expect("private key").public_key();
+        assert_eq!(public_key.as_ref(), Some(&identity.public_key));
+    }
+}
+
 /// Run a handshake with OpenSSL, and send data both ways. Returns what dimpl said, and whether
 /// the data passed. It does not if OpenSSL refuses us.
 fn handshake_with_ossl(dimpl: &mut Dtls, ossl: &mut OsslDtlsImpl) -> (DrainedOutputs, bool) {

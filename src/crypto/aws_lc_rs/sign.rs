@@ -12,6 +12,7 @@ use aws_lc_rs::signature::{EcdsaKeyPair, EcdsaSigningAlgorithm, EcdsaVerificatio
 use der::{Decode, Encode};
 use spki::{ObjectIdentifier, SubjectPublicKeyInfoOwned};
 use x509_cert::Certificate as X509Certificate;
+use zeroize::Zeroizing;
 
 use super::super::check_verify_scheme;
 use super::super::{GeneratedSigningKey, KeyProvider, SignatureVerifier, SigningKey};
@@ -168,6 +169,7 @@ impl KeyProvider for AwsLcKeyProvider {
 
                 let pkcs8_der = pkcs8
                     .to_der()
+                    .map(Zeroizing::new)
                     .map_err(|_| CryptoError::OperationFailed(CryptoOperation::EncodeKey))?;
 
                 let p256_curve = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
@@ -197,7 +199,7 @@ impl KeyProvider for AwsLcKeyProvider {
         // Check if it's a PEM encoded key
         if let Ok(pem_str) = str::from_utf8(key_der)
             && pem_str.contains("-----BEGIN")
-            && let Ok((_label, doc)) = pkcs8::Document::from_pem(pem_str)
+            && let Ok((_label, doc)) = pkcs8::SecretDocument::from_pem(pem_str)
         {
             return self.load_private_key(doc.as_bytes());
         }
