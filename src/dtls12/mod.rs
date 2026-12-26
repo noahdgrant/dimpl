@@ -26,6 +26,7 @@
 //                                    <--------             Finished
 //       Application Data             <------->     Application Data
 
+mod auth;
 mod client;
 mod context;
 mod engine;

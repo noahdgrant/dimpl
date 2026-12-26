@@ -56,6 +56,31 @@ impl OsslDtlsImpl {
         })
     }
 
+    /// An endpoint with `cert`, without SRTP, that a test can configure. The peer must show a
+    /// certificate or key, and any will do, unless `configure` says otherwise.
+    pub fn new_configured(
+        cert: OsslDtlsCert,
+        cipher_list: &str,
+        configure: impl FnOnce(&mut SslContextBuilder),
+    ) -> Result<Self, CryptoError> {
+        let mut ctx = SslContextBuilder::new(SslMethod::dtls())?;
+        ctx.set_cipher_list(cipher_list)?;
+        ctx.set_options(SslOptions::NO_DTLSV1);
+        let mode = SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT;
+        ctx.set_verify_callback(mode, |_ok, _ctx| true);
+        ctx.set_private_key(&cert.pkey)?;
+        ctx.set_certificate(&cert.x509)?;
+        configure(&mut ctx);
+        let context = ctx.build();
+        let ssl = dtls_ssl_create(&context)?;
+        Ok(OsslDtlsImpl {
+            _cert: Some(cert),
+            psk_hint: Arc::default(),
+            _context: context,
+            tls: TlsStream::new_without_srtp(ssl, IoBuffer::default()),
+        })
+    }
+
     /// An endpoint that authenticates with `identity` and `key` only: no certificate and no
     /// SRTP. It can act as either client or server.
     pub fn new_psk(cipher_list: &str, identity: &[u8], key: &[u8]) -> Result<Self, CryptoError> {
@@ -250,6 +275,39 @@ pub fn dtls_create_psk_ctx(
     });
 
     Ok(ctx.build())
+}
+
+/// Raw public keys (RFC 7250), which the openssl crate has no functions for.
+#[derive(Debug, Clone, Copy)]
+pub enum CertificateTypes {
+    /// For a client, what it can show. For a server, what it takes.
+    OfClient,
+    /// For a client, what it takes. For a server, what it can show.
+    OfServer,
+}
+
+/// Set the certificate types of RFC 7250: 0 is X.509, 2 is a raw public key.
+pub fn set_certificate_types(ctx: &mut SslContextBuilder, whose: CertificateTypes, types: &[u8]) {
+    use std::ffi::{c_int, c_void};
+
+    unsafe extern "C" {
+        fn SSL_CTX_set1_client_cert_type(ctx: *mut c_void, types: *const u8, len: usize) -> c_int;
+        fn SSL_CTX_set1_server_cert_type(ctx: *mut c_void, types: *const u8, len: usize) -> c_int;
+    }
+
+    let context = ctx.as_ptr().cast();
+    // SAFETY: the context is valid for as long as its builder, and OpenSSL copies the types.
+    let done = unsafe {
+        match whose {
+            CertificateTypes::OfClient => {
+                SSL_CTX_set1_client_cert_type(context, types.as_ptr(), types.len())
+            }
+            CertificateTypes::OfServer => {
+                SSL_CTX_set1_server_cert_type(context, types.as_ptr(), types.len())
+            }
+        }
+    };
+    assert_eq!(done, 1, "certificate types {types:?}");
 }
 
 fn openssl_name(profile: &SrtpProfile) -> &'static str {

@@ -775,6 +775,7 @@ impl Engine {
             iter,
             defragment_buffer,
             self.cipher_suite,
+            self.crypto_context.peer_has_raw_public_key(),
             Some(&mut self.transcript),
         )?;
 
@@ -1150,7 +1151,21 @@ impl Engine {
         self.timers.stop();
     }
 
-    /// Pop a buffer from the buffer pool for temporary use
+    /// Abort the connection, and tell the peer why with a fatal alert.
+    ///
+    /// Only for a handshake without keys yet, as the alert goes in epoch 0.
+    pub fn abort_with_alert(&mut self, description: u8) -> Result<(), Error> {
+        self.abort();
+        self.create_record(ContentType::Alert, 0, false, |body| {
+            body.push(2); // fatal
+            body.push(description);
+        })
+    }
+
+    /// Take a buffer that is given back soon with [`Self::push_buffer`].
+    ///
+    /// A buffer that was used before can be as large as the largest datagram, which a peer that
+    /// nobody has authenticated chose. So what is kept goes in a [`Buf::new`].
     pub(crate) fn pop_buffer(&mut self) -> Buf {
         self.buffers_free.pop()
     }

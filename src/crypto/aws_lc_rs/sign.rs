@@ -9,7 +9,7 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, UnparsedPublicKey};
 use aws_lc_rs::signature::{ECDSA_P384_SHA256_ASN1, ECDSA_P384_SHA384_ASN1};
 use aws_lc_rs::signature::{EcdsaKeyPair, EcdsaSigningAlgorithm, EcdsaVerificationAlgorithm};
 use der::{Decode, Encode};
-use spki::ObjectIdentifier;
+use spki::{ObjectIdentifier, SubjectPublicKeyInfoOwned};
 use x509_cert::Certificate as X509Certificate;
 
 use super::super::check_verify_scheme;
@@ -213,60 +213,81 @@ impl SignatureVerifier for AwsLcSignatureVerifier {
         hash_alg: HashAlgorithm,
         sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
-        if sig_alg != SignatureAlgorithm::ECDSA {
-            return Err(CryptoError::UnsupportedSignatureAlgorithm(sig_alg));
-        }
-
         let cert =
             X509Certificate::from_der(cert_der).map_err(|_| CryptoError::CertificateParseFailed)?;
         let spki = cert.tbs_certificate().subject_public_key_info();
-
-        const OID_EC_PUBLIC_KEY: ObjectIdentifier =
-            ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
-
-        if spki.algorithm.oid != OID_EC_PUBLIC_KEY {
-            return Err(CryptoError::UnsupportedPublicKeyAlgorithm);
-        }
-
-        let pubkey_bytes = spki
-            .subject_public_key
-            .as_bytes()
-            .ok_or(CryptoError::InvalidSubjectPublicKey)?;
-
-        let curve_oid: ObjectIdentifier = spki
-            .algorithm
-            .parameters
-            .as_ref()
-            .ok_or(CryptoError::MissingEcCurveParameter)?
-            .decode_as()
-            .map_err(|_| CryptoError::InvalidEcCurveParameter)?;
-
-        let group = match curve_oid {
-            OID_P256 => NamedGroup::Secp256r1,
-            OID_P384 => NamedGroup::Secp384r1,
-            _ => return Err(CryptoError::UnsupportedEcCurve),
-        };
-
-        check_verify_scheme(sig_alg, hash_alg, group)?;
-
-        let algorithm: &EcdsaVerificationAlgorithm = match (group, hash_alg) {
-            (NamedGroup::Secp256r1, HashAlgorithm::SHA256) => &ECDSA_P256_SHA256_ASN1,
-            (NamedGroup::Secp256r1, HashAlgorithm::SHA384) => &ECDSA_P256_SHA384_ASN1,
-            (NamedGroup::Secp384r1, HashAlgorithm::SHA256) => &ECDSA_P384_SHA256_ASN1,
-            (NamedGroup::Secp384r1, HashAlgorithm::SHA384) => &ECDSA_P384_SHA384_ASN1,
-            // unreachable: check_verify_scheme already validated
-            _ => unreachable!(),
-        };
-
-        let public_key = UnparsedPublicKey::new(algorithm, pubkey_bytes);
-        public_key
-            .verify(data, signature)
-            .map_err(|_| CryptoError::SignatureVerificationFailed {
-                signature: sig_alg,
-                hash: hash_alg,
-                group,
-            })
+        verify_with_key(spki, data, signature, hash_alg, sig_alg)
     }
+
+    fn verify_signature_with_public_key(
+        &self,
+        public_key: &[u8],
+        data: &[u8],
+        signature: &[u8],
+        hash_alg: HashAlgorithm,
+        sig_alg: SignatureAlgorithm,
+    ) -> Result<(), CryptoError> {
+        let spki = SubjectPublicKeyInfoOwned::from_der(public_key)
+            .map_err(|_| CryptoError::InvalidSubjectPublicKey)?;
+        verify_with_key(&spki, data, signature, hash_alg, sig_alg)
+    }
+}
+
+fn verify_with_key(
+    spki: &SubjectPublicKeyInfoOwned,
+    data: &[u8],
+    signature: &[u8],
+    hash_alg: HashAlgorithm,
+    sig_alg: SignatureAlgorithm,
+) -> Result<(), CryptoError> {
+    if sig_alg != SignatureAlgorithm::ECDSA {
+        return Err(CryptoError::UnsupportedSignatureAlgorithm(sig_alg));
+    }
+
+    const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+
+    if spki.algorithm.oid != OID_EC_PUBLIC_KEY {
+        return Err(CryptoError::UnsupportedPublicKeyAlgorithm);
+    }
+
+    let pubkey_bytes = spki
+        .subject_public_key
+        .as_bytes()
+        .ok_or(CryptoError::InvalidSubjectPublicKey)?;
+
+    let curve_oid: ObjectIdentifier = spki
+        .algorithm
+        .parameters
+        .as_ref()
+        .ok_or(CryptoError::MissingEcCurveParameter)?
+        .decode_as()
+        .map_err(|_| CryptoError::InvalidEcCurveParameter)?;
+
+    let group = match curve_oid {
+        OID_P256 => NamedGroup::Secp256r1,
+        OID_P384 => NamedGroup::Secp384r1,
+        _ => return Err(CryptoError::UnsupportedEcCurve),
+    };
+
+    check_verify_scheme(sig_alg, hash_alg, group)?;
+
+    let algorithm: &EcdsaVerificationAlgorithm = match (group, hash_alg) {
+        (NamedGroup::Secp256r1, HashAlgorithm::SHA256) => &ECDSA_P256_SHA256_ASN1,
+        (NamedGroup::Secp256r1, HashAlgorithm::SHA384) => &ECDSA_P256_SHA384_ASN1,
+        (NamedGroup::Secp384r1, HashAlgorithm::SHA256) => &ECDSA_P384_SHA256_ASN1,
+        (NamedGroup::Secp384r1, HashAlgorithm::SHA384) => &ECDSA_P384_SHA384_ASN1,
+        // unreachable: check_verify_scheme already validated
+        _ => unreachable!(),
+    };
+
+    let public_key = UnparsedPublicKey::new(algorithm, pubkey_bytes);
+    public_key
+        .verify(data, signature)
+        .map_err(|_| CryptoError::SignatureVerificationFailed {
+            signature: sig_alg,
+            hash: hash_alg,
+            group,
+        })
 }
 
 /// Static instance of the key provider.

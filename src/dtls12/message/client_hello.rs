@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use super::{CipherSuiteVec, CompressionMethod, CompressionMethodVec, Dtls12CipherSuite};
 use super::{Cookie, Extension, ExtensionType, ProtocolVersion, Random, SessionId};
 use super::{ECPointFormatsExtension, SignatureAlgorithmsExtension};
@@ -9,7 +11,9 @@ use nom::error::{Error, ErrorKind};
 use nom::number::complete::{be_u8, be_u16};
 use nom::{Err, IResult};
 
+use super::OfferedTypes;
 use super::extension::ExtensionVec;
+use super::extensions::certificate_type::parse_offered;
 use crate::Config;
 use crate::buffer::Buf;
 use crate::util::many1;
@@ -32,6 +36,7 @@ struct ParsedExtensions {
     supported_groups: Option<NamedGroupVec>,
     signature_algorithms: Option<SignatureAndHashAlgorithmVec>,
     srtp_profiles: Option<SrtpProfileVec>,
+    certificate_types: OfferedTypes,
 }
 
 impl ClientHello {
@@ -55,13 +60,19 @@ impl ClientHello {
         }
     }
 
-    /// Add all required extensions for DTLS handshake
-    pub fn with_extensions(mut self, buf: &mut Buf, config: &Config) -> Self {
+    /// Add all required extensions for DTLS handshake, and the `extra` ones.
+    pub fn with_extensions(
+        mut self,
+        buf: &mut Buf,
+        config: &Config,
+        extra: &[(ExtensionType, Vec<u8>)],
+    ) -> Self {
         // Clear the extension data buffer
         buf.clear();
 
         // First write all extension data
-        let mut ranges = ArrayVec::<(ExtensionType, usize, usize), 8>::new();
+        let mut ranges =
+            ArrayVec::<(ExtensionType, usize, usize), { ExtensionType::supported().len() }>::new();
 
         // Check if provider has ECDH support
         let has_ecdh = config.crypto_provider().has_ecdh();
@@ -122,6 +133,12 @@ impl ClientHello {
             start_pos,
             start_pos, // No data at all
         ));
+
+        for (extension_type, data) in extra {
+            let start_pos = buf.len();
+            buf.extend_from_slice(data);
+            ranges.push((*extension_type, start_pos, buf.len()));
+        }
 
         // Now create all extensions using ranges
         for (extension_type, start, end) in ranges {
@@ -251,6 +268,12 @@ impl ClientHello {
                     ExtensionType::EcPointFormats => {
                         ECPointFormatsExtension::parse(data)?;
                     }
+                    ExtensionType::ClientCertificateType => {
+                        parsed.certificate_types.client = Some(parse_offered(data)?.1);
+                    }
+                    ExtensionType::ServerCertificateType => {
+                        parsed.certificate_types.server = Some(parse_offered(data)?.1);
+                    }
                     _ => {}
                 }
                 extensions.try_push(extension).map_err(|_| {
@@ -273,6 +296,11 @@ impl ClientHello {
 
     pub fn srtp_profiles(&self) -> Option<&SrtpProfileVec> {
         self.parsed_extensions.srtp_profiles.as_ref()
+    }
+
+    /// The certificate types of RFC 7250 that the client offers.
+    pub fn certificate_types(&self) -> &OfferedTypes {
+        &self.parsed_extensions.certificate_types
     }
 
     pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {
@@ -386,7 +414,7 @@ mod tests {
 
     #[test]
     fn duplicate_supported_extensions_are_rejected() {
-        for count in [2, 9] {
+        for count in [2, ExtensionType::supported().len() + 1] {
             let mut message = MESSAGE.to_vec();
             message.extend_from_slice(&(count as u16 * 4).to_be_bytes());
             for _ in 0..count {

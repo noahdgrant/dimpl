@@ -1,5 +1,7 @@
 # Unreleased
 
+  * Raw public keys (RFC 7250) for DTLS 1.2, and a verifier that decides on the peer during the handshake;
+    new `Dtls::new_12_with_credentials` and `Output::PeerRawPublicKey`
   * Add the cipher suite `ECDHE_ECDSA_AES128_CCM_8` for DTLS 1.2
   * New `PskClient`, only a DTLS 1.2 client with pre-shared keys, for small programs
   * Auto server keeps the last packets for a fallback to DTLS 1.2, and no longer ends when there are too many

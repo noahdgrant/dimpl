@@ -1,5 +1,6 @@
 use super::SrtpProfileVec;
 use super::extension::ExtensionVec;
+use super::extensions::certificate_type::{SelectedTypes, parse_selected};
 use super::extensions::use_srtp::{SrtpProfileId, UseSrtpExtension};
 use super::{CompressionMethod, Dtls12CipherSuite, Extension, ExtensionType};
 use super::{ProtocolVersion, Random, SessionId};
@@ -19,6 +20,7 @@ pub struct ServerHello {
     pub extensions: Option<ExtensionVec>,
     // Receive-side values; outbound serialization uses the raw extensions above.
     srtp_profiles: Option<SrtpProfileVec>,
+    certificate_types: SelectedTypes,
 }
 
 impl ServerHello {
@@ -38,6 +40,7 @@ impl ServerHello {
             compression_method,
             extensions,
             srtp_profiles: None,
+            certificate_types: SelectedTypes::default(),
         }
     }
 
@@ -46,7 +49,13 @@ impl ServerHello {
     /// - Uses the provided buffer to stage extension bytes and then stores Range references
     /// - Includes UseSRTP if a profile is provided
     /// - Includes Extended Master Secret if the flag is set
-    pub fn with_extensions(mut self, buf: &mut Buf, srtp_profile: Option<SrtpProfileId>) -> Self {
+    /// - Includes the certificate types that are to be told to the client
+    pub fn with_extensions(
+        mut self,
+        buf: &mut Buf,
+        srtp_profile: Option<SrtpProfileId>,
+        certificate_types: SelectedTypes,
+    ) -> Self {
         // Clear the buffer and collect extension byte ranges
         buf.clear();
 
@@ -72,6 +81,23 @@ impl ServerHello {
         buf.push(0); // renegotiated_connection length = 0
         ranges.push((ExtensionType::RenegotiationInfo, start, buf.len()));
 
+        for (extension_type, value) in [
+            (
+                ExtensionType::ClientCertificateType,
+                certificate_types.client,
+            ),
+            (
+                ExtensionType::ServerCertificateType,
+                certificate_types.server,
+            ),
+        ] {
+            if let Some(value) = value {
+                let start = buf.len();
+                buf.push(value);
+                ranges.push((extension_type, start, buf.len()));
+            }
+        }
+
         let mut extensions = ExtensionVec::new();
         for (t, s, e) in ranges {
             extensions.push(Extension {
@@ -87,6 +113,7 @@ impl ServerHello {
     pub fn parse(input: &[u8], base_offset: usize) -> IResult<&[u8], ServerHello> {
         let original_input = input;
         let mut srtp_profiles = None;
+        let mut certificate_types = SelectedTypes::default();
         let (input, server_version) = ProtocolVersion::parse(input)?;
         let (input, random) = Random::parse(input)?;
         let (input, session_id) = SessionId::parse(input)?;
@@ -135,11 +162,20 @@ impl ServerHello {
                                 ErrorKind::LengthValue,
                             )));
                         }
-                        if ext.extension_type == ExtensionType::UseSrtp {
-                            let range = &ext.extension_data_range;
-                            let data =
-                                &original_input[range.start - base_offset..range.end - base_offset];
-                            srtp_profiles = Some(UseSrtpExtension::parse(data)?.1.profiles);
+                        let range = &ext.extension_data_range;
+                        let data =
+                            &original_input[range.start - base_offset..range.end - base_offset];
+                        match ext.extension_type {
+                            ExtensionType::UseSrtp => {
+                                srtp_profiles = Some(UseSrtpExtension::parse(data)?.1.profiles);
+                            }
+                            ExtensionType::ClientCertificateType => {
+                                certificate_types.client = Some(parse_selected(data)?.1);
+                            }
+                            ExtensionType::ServerCertificateType => {
+                                certificate_types.server = Some(parse_selected(data)?.1);
+                            }
+                            _ => {}
                         }
                         extensions_vec.try_push(ext).map_err(|_| {
                             Err::Failure(Error::new(current_input, ErrorKind::LengthValue))
@@ -165,12 +201,18 @@ impl ServerHello {
                 compression_method,
                 extensions,
                 srtp_profiles,
+                certificate_types,
             },
         ))
     }
 
     pub fn srtp_profiles(&self) -> Option<&SrtpProfileVec> {
         self.srtp_profiles.as_ref()
+    }
+
+    /// The certificate types of RFC 7250 that the server selected.
+    pub fn certificate_types(&self) -> SelectedTypes {
+        self.certificate_types
     }
 
     pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {

@@ -12,6 +12,7 @@
 //
 // This implementation mirrors the client structure and ordering for a DTLS server.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -23,6 +24,7 @@ use crate::Instant;
 use crate::buffer::{Buf, ToBuf};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Client;
+use crate::dtls12::auth::{CertificateAuth, Refusal};
 use crate::dtls12::client::LocalEvent;
 use crate::dtls12::context::AuthMode;
 use crate::dtls12::engine::Engine;
@@ -33,11 +35,11 @@ use crate::dtls12::message::{ClientCertificateType, CompressionMethod, ContentTy
 use crate::dtls12::message::{Cookie, CurveType, DistinguishedName, ExchangeKeys, ExtensionType};
 use crate::dtls12::message::{HashAlgorithm, HelloVerifyRequest, KeyExchangeAlgorithm};
 use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVersion, Random};
-use crate::dtls12::message::{ServerHello, SessionId, SignatureAlgorithm};
+use crate::dtls12::message::{SelectedTypes, ServerHello, SessionId, SignatureAlgorithm};
 use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId};
 use crate::sync::Arc;
 use crate::timer::Timeout;
-use crate::{Config, Error, InternalError, Output, SeededRng};
+use crate::{Config, Credentials, Error, InternalError, Output, SeededRng};
 
 /// Length of the random dummy PSK used when identity resolution fails.
 /// Fixed so handshake timing does not leak the failure, and long enough
@@ -77,7 +79,10 @@ pub struct Server {
     /// Client random. Set by ClientHello.
     client_random: Option<Random>,
 
-    /// Client certificates
+    /// The types of certificate or key to tell the client in our ServerHello
+    certificate_types: SelectedTypes,
+
+    /// Client certificates, or its raw public key
     client_certificates: Vec<Buf>,
 
     /// Buffer for defragmenting handshakes
@@ -128,25 +133,21 @@ enum State {
 impl Server {
     /// Create a new DTLS server
     pub fn new(config: Arc<Config>, certificate: crate::DtlsCertificate, now: Instant) -> Server {
-        assert!(
-            !certificate.certificate.is_empty(),
-            "Server certificate cannot be empty"
-        );
-        // unwrap: malformed private_key bytes are a programmer error from the
-        // caller who constructed DtlsCertificate; panic matches the prior
-        // CryptoContext::new behavior which also panicked on empty/invalid
-        // key material.
-        let private_key = config
-            .crypto_provider()
-            .key_provider
-            .load_private_key(&certificate.private_key)
-            .expect("Failed to parse server private key");
-        let auth = AuthMode::Certificate {
-            certificate: certificate.certificate,
-            private_key,
-        };
+        let auth = CertificateAuth::new(certificate, &config, "Server");
+        let auth = AuthMode::Certificate(Box::new(auth));
         let engine = Engine::new(config, auth);
         Self::new_with_engine(engine, now)
+    }
+
+    /// Create a new DTLS server with credentials that say whom to trust.
+    pub fn with_credentials(
+        config: Arc<Config>,
+        credentials: Credentials,
+        now: Instant,
+    ) -> Result<Server, Error> {
+        let auth = CertificateAuth::with_credentials(credentials, &config)?;
+        let engine = Engine::new(config, AuthMode::Certificate(Box::new(auth)));
+        Ok(Self::new_with_engine(engine, now))
     }
 
     /// Create a new PSK-only DTLS server (no certificate).
@@ -174,6 +175,7 @@ impl Server {
             client_supported_groups: None,
             client_signature_algorithms: None,
             client_random: None,
+            certificate_types: SelectedTypes::default(),
             client_certificates: Vec::with_capacity(3),
             defragment_buffer,
             captured_session_hash: None,
@@ -425,6 +427,16 @@ impl State {
         let has_common_group =
             negotiate_named_group(server.engine.config(), ch.supported_groups()).is_ok();
 
+        // Suites with a certificate or key are only usable with a type of it in common with the
+        // client (RFC 7250, section 4.2). Otherwise one with a pre-shared key may still work.
+        let ask_client = server.engine.config().require_client_certificate();
+        let certificate_types = server
+            .engine
+            .crypto_context_mut()
+            .certificate_auth_mut()
+            .map(|auth| auth.choose_types(ch.certificate_types(), ask_client));
+        let has_common_type = !matches!(certificate_types, Some(Err(_)));
+
         // Client offered suites; we pick per client order intersecting allowed and server key compatibility
         let mut selected: Option<Dtls12CipherSuite> = None;
         for s in ch.cipher_suites.iter() {
@@ -433,20 +445,30 @@ impl State {
                 .engine
                 .crypto_context()
                 .is_cipher_suite_compatible(*s);
-            let needs_group = s.has_ecc();
-            let has_usable_kx = !needs_group || has_common_group;
-            if is_allowed && is_compatible && has_usable_kx {
+            let has_usable_kx = !s.has_ecc() || has_common_group;
+            let has_usable_type = s.is_psk() || has_common_type;
+            if is_allowed && is_compatible && has_usable_kx && has_usable_type {
                 selected = Some(*s);
                 break;
             }
         }
 
         let Some(cs) = selected else {
+            if let Some(Err(refusal)) = certificate_types {
+                return refuse(server, refusal);
+            }
             return Err((Error::SecurityError(
                 crate::SecurityError::NoMutuallyAcceptableCipherSuite,
             ))
             .into());
         };
+
+        // The answers of RFC 7250 only belong in a hello that comes before a certificate or key.
+        if !cs.is_psk()
+            && let Some(Ok(types)) = certificate_types
+        {
+            server.certificate_types = types;
+        }
 
         server.engine.set_cipher_suite(cs);
         server.client_random = Some(client_random);
@@ -503,6 +525,7 @@ impl State {
         // unwrap: is ok because we set the random in handle_timeout
         let random = server.random.unwrap();
         let negotiated_srtp_profile = server.negotiated_srtp_profile;
+        let certificate_types = server.certificate_types;
         let extension_data = &mut server.extension_data;
 
         // Send ServerHello
@@ -515,6 +538,7 @@ impl State {
                     random,
                     session_id,
                     negotiated_srtp_profile,
+                    certificate_types,
                     extension_data,
                 )
             })?;
@@ -662,7 +686,7 @@ impl State {
             .engine
             .create_handshake(MessageType::ServerKeyExchange, move |body, engine| {
                 PskParams::serialize_from_bytes(&hint, body);
-                let kx_buf = engine.pop_buffer();
+                let kx_buf = Buf::new();
                 let pubkey = engine
                     .crypto_context_mut()
                     .init_ecdh_server(named_group, kx_buf)
@@ -744,19 +768,11 @@ impl State {
         drop(maybe);
 
         if cert_ranges.is_empty() {
-            // The handshake has no key material yet, so send a fatal alert in epoch 0.
-            server.engine.abort();
-            server
-                .engine
-                .create_record(ContentType::Alert, 0, false, |body| {
-                    body.push(2); // fatal
-                    body.push(40); // handshake_failure
-                })?;
-            server.state = State::Closed;
-            return Err(Error::CertificateError(
-                crate::CertificateError::NoClientCertificateReceived,
-            )
-            .into());
+            let refusal = Refusal {
+                alert: 40, // handshake_failure
+                error: crate::CertificateError::NoClientCertificateReceived,
+            };
+            return refuse(server, refusal);
         } else {
             // Store and verify via callback
             debug!(
@@ -773,7 +789,21 @@ impl State {
                 server.client_certificates.push(cert_data.to_buf());
             }
 
-            server.local_events.push_back(LocalEvent::PeerCert);
+            // Ask whether to trust the client. CertificateVerify then has to prove that it has
+            // the private key.
+            let auth = server.engine.crypto_context().certificate_auth();
+            let auth = auth.ok_or(Error::CryptoError(
+                crate::CryptoError::NoPrivateKeyConfigured,
+            ))?;
+            let has_verifier = auth.has_verifier();
+            if let Err(refusal) = auth.verify_peer(&server.client_certificates) {
+                return refuse(server, refusal);
+            }
+
+            // Without a verifier, the application gets the certificate at once.
+            if !has_verifier {
+                server.local_events.push_back(LocalEvent::PeerCert);
+            }
         }
 
         Ok(Self::AwaitClientKeyExchange)
@@ -819,7 +849,7 @@ impl State {
                     drop(maybe);
 
                     let psk = resolve_psk(server, identity_range)?;
-                    let buf = server.engine.pop_buffer();
+                    let buf = Buf::new();
                     let client_pub = &server.defragment_buffer[public_key_range];
                     let crypto = server.engine.crypto_context_mut();
                     crypto
@@ -861,7 +891,7 @@ impl State {
             let client_pub = &server.defragment_buffer[public_key_range];
 
             // Compute shared secret
-            let buf = server.engine.pop_buffer();
+            let buf = Buf::new();
             server
                 .engine
                 .crypto_context_mut()
@@ -871,7 +901,7 @@ impl State {
 
         // Capture session hash for EMS now (up to ClientKeyExchange)
         let suite_hash = suite.hash_algorithm();
-        let mut buf = server.engine.pop_buffer();
+        let mut buf = Buf::new();
         server.engine.transcript_hash(suite_hash, &mut buf);
         server.captured_session_hash = Some(buf);
 
@@ -935,7 +965,7 @@ impl State {
         // Get handshake data BEFORE processing CertificateVerify message
         // According to TLS spec, signature is over all handshake messages
         // up to but not including CertificateVerify
-        let data = server.engine.transcript().to_buf();
+        let signed_len = server.engine.transcript().len();
 
         let maybe = server.engine.next_handshake(
             MessageType::CertificateVerify,
@@ -980,7 +1010,7 @@ impl State {
             .engine
             .crypto_context()
             .verify_signature(
-                &data,
+                &server.engine.transcript()[..signed_len],
                 &temp_signed,
                 signature_bytes,
                 &server.client_certificates[0],
@@ -988,6 +1018,16 @@ impl State {
             .map_err(Error::CryptoError)?;
 
         debug!("Client CertificateVerify verified successfully");
+
+        let crypto = server.engine.crypto_context();
+        if crypto.peer_has_raw_public_key() {
+            server.local_events.push_back(LocalEvent::PeerRawPublicKey);
+        } else if crypto
+            .certificate_auth()
+            .is_some_and(|auth| auth.has_verifier())
+        {
+            server.local_events.push_back(LocalEvent::PeerCert);
+        }
 
         Ok(Self::AwaitChangeCipherSpec)
     }
@@ -1205,6 +1245,13 @@ impl State {
     }
 }
 
+/// End the handshake, and tell the client why.
+fn refuse<T>(server: &mut Server, refusal: Refusal) -> Result<T, InternalError> {
+    server.state = State::Closed;
+    server.engine.abort_with_alert(refusal.alert)?;
+    Err(Error::CertificateError(refusal.error).into())
+}
+
 /// The server's cookie secret: drawn from the random source the first time, then kept.
 fn server_cookie_secret(
     slot: &mut Option<[u8; 32]>,
@@ -1288,8 +1335,9 @@ fn select_named_group(
 
 fn handshake_create_certificate(body: &mut Buf, engine: &mut Engine) -> Result<(), Error> {
     let crypto = engine.crypto_context();
-    crypto.serialize_client_certificate(body);
-    Ok(())
+    crypto
+        .serialize_certificate(body)
+        .map_err(Error::CryptoError)
 }
 
 fn handshake_create_server_hello(
@@ -1298,6 +1346,7 @@ fn handshake_create_server_hello(
     random: Random,
     session_id: SessionId,
     negotiated_srtp_profile: Option<SrtpProfile>,
+    certificate_types: SelectedTypes,
     extension_data: &mut Buf,
 ) -> Result<(), Error> {
     let server_version = ProtocolVersion::DTLS1_2;
@@ -1320,7 +1369,7 @@ fn handshake_create_server_hello(
         CompressionMethod::Null,
         None,
     )
-    .with_extensions(extension_data, srtp_pid);
+    .with_extensions(extension_data, srtp_pid, certificate_types);
 
     sh.serialize(extension_data, body);
     Ok(())
@@ -1349,7 +1398,7 @@ fn handshake_create_server_key_exchange(
     match key_exchange_algorithm {
         KeyExchangeAlgorithm::EECDH => {
             let (curve_type, named_group) = (CurveType::NamedCurve, named_group);
-            let kx_buf = engine.pop_buffer();
+            let kx_buf = Buf::new();
             let pubkey = engine
                 .crypto_context_mut()
                 .init_ecdh_server(named_group, kx_buf)

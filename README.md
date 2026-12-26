@@ -70,6 +70,13 @@ handshake messages, but it does not perform any PKI validation. Your
 application is responsible for validating the peer certificate according to
 your policy (fingerprint, chain building, name/EKU checks, pinning, etc.).
 
+### Raw public keys
+`Dtls::new_12_with_credentials` is a DTLS 1.2 endpoint with a raw
+public key ([RFC 7250]), a certificate, or both. The two ends agree on what each of them shows.
+Your `PeerVerifier` decides whether to trust the peer, during the handshake:
+it only ends as connected if the verifier trusts the peer, and the peer proved that it has the
+private key. The default verifier methods trust nobody.
+
 ### Sans‑IO integration model
 Drive the engine with three calls:
 - [`Dtls::handle_packet`][handle_packet] — feed an entire
@@ -86,6 +93,7 @@ references into your provided buffer:
 - `Timeout(Instant)`: schedule a timer and call `handle_timeout` at/after it
 - `Connected`: handshake complete
 - `PeerCert(&[u8])`: peer leaf certificate (DER) — validate in your app
+- `PeerRawPublicKey(&[u8])`: raw public key of the peer (DER), which your `PeerVerifier` trusts
 - `KeyingMaterial(KeyingMaterial, SrtpProfile)`: DTLS‑SRTP export
 - `ApplicationData(&[u8])`: plaintext received from peer
 - `CloseNotify`: peer sent a `close_notify` alert (graceful shutdown)
@@ -253,6 +261,7 @@ Rust 1.89.0
 [output]: https://docs.rs/dimpl/latest/dimpl/enum.Output.html
 [RFC 5764]: https://www.rfc-editor.org/rfc/rfc5764
 [RFC 7714]: https://www.rfc-editor.org/rfc/rfc7714
+[RFC 7250]: https://www.rfc-editor.org/rfc/rfc7250
 [RFC 7627]: https://www.rfc-editor.org/rfc/rfc7627
 
 

@@ -34,7 +34,7 @@ mod stream;
 
 mod dtls;
 use dimpl::SrtpProfile;
-pub use dtls::{OsslDtlsImpl, dtls_ssl_create};
+pub use dtls::{CertificateTypes, OsslDtlsImpl, dtls_ssl_create, set_certificate_types};
 
 pub use io_buf::DatagramSend;
 use std::collections::VecDeque;

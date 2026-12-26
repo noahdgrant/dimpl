@@ -10,7 +10,8 @@ use std::time::Instant;
 
 use dimpl::certificate::generate_self_signed_certificate;
 use dimpl::crypto::Dtls12CipherSuite;
-use dimpl::{Config, ConfigBuilder, Dtls, Output, PskResolver};
+use dimpl::{Config, ConfigBuilder, Credentials, Dtls, Output};
+use dimpl::{PeerRejected, PeerVerifier, PskResolver};
 
 /// Counts what the current thread holds, as each test runs on its own.
 struct CountingAllocator;
@@ -47,6 +48,8 @@ const HANDSHAKE: u8 = 22;
 const CHANGE_CIPHER_SPEC: u8 = 20;
 const ALERT: u8 = 21;
 const CERTIFICATE: u8 = 11;
+const SERVER_KEY_EXCHANGE: u8 = 12;
+const CERTIFICATE_VERIFY: u8 = 15;
 
 /// What small devices would configure: some datagrams of 1280 bytes.
 const SMALL_LIMIT: usize = 4096;
@@ -57,16 +60,20 @@ enum Endpoint {
     PskServer12,
     PskServer12WithoutCookie,
     CertificateClient12,
+    RawKeyClient12,
+    RawKeyServer12WithoutCookie,
     Client13,
     Server13,
     AutoServer,
 }
 
-const ENDPOINTS: [Endpoint; 7] = [
+const ENDPOINTS: [Endpoint; 9] = [
     Endpoint::PskClient12,
     Endpoint::PskServer12,
     Endpoint::PskServer12WithoutCookie,
     Endpoint::CertificateClient12,
+    Endpoint::RawKeyClient12,
+    Endpoint::RawKeyServer12WithoutCookie,
     Endpoint::Client13,
     Endpoint::Server13,
     Endpoint::AutoServer,
@@ -77,6 +84,15 @@ struct FixedPsk;
 impl PskResolver for FixedPsk {
     fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
         Some(b"0123456789abcdef".to_vec())
+    }
+}
+
+/// A public key is no secret, so a forger can show one that is trusted.
+struct TrustAll;
+
+impl PeerVerifier for TrustAll {
+    fn verify_raw_public_key(&self, _public_key: &[u8]) -> Result<(), PeerRejected> {
+        Ok(())
     }
 }
 
@@ -92,6 +108,7 @@ fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
             .dtls12_cipher_suites(&psk_suite)
             .use_server_cookie(matches!(endpoint, Endpoint::PskServer12))
             .with_psk_server(None, Arc::new(FixedPsk)),
+        Endpoint::RawKeyServer12WithoutCookie => config.use_server_cookie(false),
         _ => config,
     };
     let config = Arc::new(config.build().expect("config"));
@@ -101,12 +118,21 @@ fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
             Dtls::new_12_psk(config, now)
         }
         Endpoint::CertificateClient12 => Dtls::new_12(config, certificate, now),
+        Endpoint::RawKeyClient12 | Endpoint::RawKeyServer12WithoutCookie => {
+            // What the key says of itself does not matter here.
+            let credentials = Credentials::new(Arc::new(TrustAll))
+                .with_raw_public_key(vec![0x30], certificate.private_key);
+            Dtls::new_12_with_credentials(config, credentials, now).expect("credentials")
+        }
         Endpoint::Client13 | Endpoint::Server13 => Dtls::new_13(config, certificate, now),
         Endpoint::AutoServer => Dtls::new_auto(config, certificate, now),
     };
     dtls.set_active(matches!(
         endpoint,
-        Endpoint::PskClient12 | Endpoint::CertificateClient12 | Endpoint::Client13
+        Endpoint::PskClient12
+            | Endpoint::CertificateClient12
+            | Endpoint::RawKeyClient12
+            | Endpoint::Client13
     ));
     dtls.handle_timeout(now).expect("start");
     drain(&mut dtls);
@@ -232,8 +258,11 @@ struct Held {
 impl Held {
     /// In quarters of the limit, without what does not grow with it.
     fn assert_within(self, quarters: (usize, usize), limit: usize, what: &str) {
-        // For the queues themselves, and what is known of a few records.
-        let rest = 1024;
+        self.assert_within_and(1024, quarters, limit, what);
+    }
+
+    /// `rest` is for the queues themselves, and what is known of a few records.
+    fn assert_within_and(self, rest: usize, quarters: (usize, usize), limit: usize, what: &str) {
         if std::env::var_os("SHOW_HELD").is_some() {
             println!("{what}: {self:?} with a limit of {limit}");
         }
@@ -344,19 +373,39 @@ fn vector(size: usize, body: &[u8]) -> Vec<u8> {
     [&length[4 - size..], body].concat()
 }
 
-/// The end of a hello: extended master secret, and one that nobody knows.
-fn extensions(unknown: usize) -> Vec<u8> {
-    let unknown = vector(2, &vec![0; unknown]);
-    vector(2, &[&[0, 23, 0, 0, 0xff, 0x77], &unknown[..]].concat())
+/// A public key of P-256: the base point of the curve.
+fn public_key() -> Vec<u8> {
+    let hex = b"046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296\
+                4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+    let digit = |byte: u8| (byte as char).to_digit(16).expect("a digit") as u8;
+    hex.chunks(2)
+        .map(|pair| digit(pair[0]) << 4 | digit(pair[1]))
+        .collect()
 }
 
-fn server_hello(suite: [u8; 2], unknown: usize) -> Vec<u8> {
+/// The end of a hello: extended master secret, and one that nobody knows.
+fn extensions(known: &[u8], unknown: usize) -> Vec<u8> {
+    let unknown = vector(2, &vec![0; unknown]);
+    vector(2, &[known, &[0, 23, 0, 0, 0xff, 0x77], &unknown].concat())
+}
+
+fn client_hello(suite: [u8; 2], known: &[u8], unknown: usize) -> Vec<u8> {
+    let mut out = vec![0xfe, 0xfd];
+    out.extend([1; 32]);
+    out.extend([0, 0]);
+    out.extend(vector(2, &suite));
+    out.extend([1, 0]);
+    out.extend(extensions(known, unknown));
+    out
+}
+
+fn server_hello(suite: [u8; 2], known: &[u8], unknown: usize) -> Vec<u8> {
     let mut out = vec![0xfe, 0xfd];
     out.extend([2; 32]);
     out.push(0);
     out.extend(suite);
     out.push(0);
-    out.extend(extensions(unknown));
+    out.extend(extensions(known, unknown));
     out
 }
 
@@ -368,26 +417,50 @@ fn server_hello(suite: [u8; 2], unknown: usize) -> Vec<u8> {
 fn forged_flight(endpoint: Endpoint, limit: usize) -> Held {
     let room = limit - 400;
     let psk_suite = [0xc0, 0xa8];
+    let ecdsa_suite = [0xc0, 0x2b];
+    let raw_key = vector(3, &vec![0x30; room - 20]);
+    // The proof of the private key, which is wrong, and as large as it can be.
+    let proof = [&[4, 3], &vector(2, &vec![0; room - 200])[..]].concat();
+    let server_key_exchange = [&[3, 0, 23], &vector(1, &public_key())[..], &proof].concat();
     let messages = match endpoint {
         Endpoint::PskClient12 => vec![
-            (2, server_hello(psk_suite, room - 60)),
+            (2, server_hello(psk_suite, &[], room - 60)),
             (12, vector(2, &vec![b'h'; room - 20])),
             (14, Vec::new()),
         ],
         Endpoint::PskServer12WithoutCookie => {
-            let mut client_hello = vec![0xfe, 0xfd];
-            client_hello.extend([1; 32]);
-            client_hello.extend([0, 0]);
-            client_hello.extend(vector(2, &psk_suite));
-            client_hello.extend([1, 0]);
-            client_hello.extend(extensions(room - 60));
-            vec![(1, client_hello), (16, vector(2, &vec![b'i'; room - 20]))]
+            vec![
+                (1, client_hello(psk_suite, &[], room - 60)),
+                (16, vector(2, &vec![b'i'; room - 20])),
+            ]
         }
         Endpoint::CertificateClient12 => {
             let certificate = vector(3, &vec![0x30; room - 20]);
             vec![
-                (2, server_hello([0xc0, 0x2b], room - 60)),
+                (2, server_hello(ecdsa_suite, &[], room - 60)),
                 (CERTIFICATE, vector(3, &certificate)),
+                (SERVER_KEY_EXCHANGE, server_key_exchange),
+            ]
+        }
+        Endpoint::RawKeyClient12 => {
+            // server_certificate_type
+            let known = [0, 20, 0, 1, 2];
+            vec![
+                (2, server_hello(ecdsa_suite, &known, room - 60)),
+                (CERTIFICATE, raw_key),
+                (SERVER_KEY_EXCHANGE, server_key_exchange),
+            ]
+        }
+        Endpoint::RawKeyServer12WithoutCookie => {
+            let mut known = vec![0, 10, 0, 4, 0, 2, 0, 23]; // P-256
+            known.extend([0, 13, 0, 4, 0, 2, 4, 3]); // ECDSA with SHA-256
+            known.extend([0, 19, 0, 2, 1, 2]); // client_certificate_type
+            known.extend([0, 20, 0, 2, 1, 2]); // server_certificate_type
+            vec![
+                (1, client_hello(ecdsa_suite, &known, room - 100)),
+                (CERTIFICATE, raw_key),
+                (16, vector(1, &public_key())),
+                (CERTIFICATE_VERIFY, proof),
             ]
         }
         _ => unreachable!("no flight for {endpoint:?}"),
@@ -416,7 +489,8 @@ fn forged_flight(endpoint: Endpoint, limit: usize) -> Held {
     // Copies, so that what the endpoint holds is all that changes.
     let most = most_held(&mut dtls, datagrams.iter().cloned());
     let state = match endpoint {
-        Endpoint::CertificateClient12 => "AwaitServerKeyExchange",
+        Endpoint::CertificateClient12 | Endpoint::RawKeyClient12 => "AwaitServerKeyExchange",
+        Endpoint::RawKeyServer12WithoutCookie => "AwaitCertificateVerify",
         _ => "AwaitChangeCipherSpec",
     };
     assert!(format!("{dtls:?}").contains(state), "{dtls:?}");
@@ -428,11 +502,20 @@ fn a_forged_flight_of_large_messages_is_bounded() {
     for (endpoint, quarters) in [
         (Endpoint::PskClient12, (17, 23)),
         (Endpoint::PskServer12WithoutCookie, (19, 23)),
-        (Endpoint::CertificateClient12, (20, 23)),
+        (Endpoint::CertificateClient12, (24, 35)),
+        (Endpoint::RawKeyClient12, (24, 35)),
+        (Endpoint::RawKeyServer12WithoutCookie, (24, 35)),
     ] {
         for limit in [2048, SMALL_LIMIT, 8192, 60_000] {
             let what = format!("{endpoint:?}, forged flight");
-            forged_flight(endpoint, limit).assert_within(quarters, limit, &what);
+            // A server with certificates also has its own, its key exchange, and what it knows of
+            // each certificate of the client.
+            let rest = match endpoint {
+                Endpoint::RawKeyServer12WithoutCookie => 3 * 1024,
+                _ => 1024,
+            };
+            let most = forged_flight(endpoint, limit);
+            most.assert_within_and(rest, quarters, limit, &what);
         }
     }
 }

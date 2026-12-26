@@ -4,6 +4,8 @@
 mod ossl_helper;
 
 mod common;
+#[cfg(feature = "rcgen")]
+mod credentials;
 mod crypto;
 #[cfg(feature = "rcgen")]
 mod data;

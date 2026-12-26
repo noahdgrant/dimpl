@@ -7,11 +7,12 @@ use arrayvec::ArrayVec;
 
 use crate::CryptoError;
 use crate::buffer::{Buf, TmpBuf, ToBuf};
+use crate::credentials::CertificateType;
 use crate::crypto;
 use crate::crypto::SrtpProfile;
 use crate::crypto::{Aad, Iv, Nonce};
+use crate::dtls12::auth::CertificateAuth;
 use crate::dtls12::message::DigitallySigned;
-use crate::dtls12::message::{Asn1Cert, Certificate};
 use crate::dtls12::message::{CurveType, Dtls12CipherSuite, HashAlgorithm};
 use crate::dtls12::message::{NamedGroup, SignatureAlgorithm};
 use crate::sync::Arc;
@@ -75,13 +76,8 @@ pub struct CryptoContext {
 
 /// Authentication mode for a DTLS 1.2 session.
 pub enum AuthMode {
-    /// Certificate-based authentication (ECDHE_ECDSA suites).
-    Certificate {
-        /// DER-encoded certificate.
-        certificate: Vec<u8>,
-        /// Parsed signing key for the certificate.
-        private_key: Box<dyn crypto::SigningKey>,
-    },
+    /// Certificates or raw public keys (ECDHE_ECDSA suites).
+    Certificate(Box<CertificateAuth>),
     /// Pre-shared key authentication (PSK suites).
     /// The actual PSK value is resolved during the handshake via [`CryptoContext::set_psk`].
     Psk,
@@ -416,35 +412,44 @@ impl CryptoContext {
         }
     }
 
-    /// Get client certificate for authentication.
-    ///
-    /// Invariant: callers must only invoke this for certificate-based suites.
-    /// PSK handshakes never send a Certificate message (RFC 4279), and the
-    /// state machine routes around this path via `cs.is_psk()` checks before
-    /// reaching Certificate serialization. Violating the invariant is a
-    /// programmer bug and panics.
-    pub fn get_client_certificate(&self) -> Certificate {
-        let AuthMode::Certificate { certificate, .. } = &self.auth else {
-            panic!("get_client_certificate called in PSK mode");
-        };
-        let cert = Asn1Cert(0..certificate.len());
-        let mut certs = ArrayVec::new();
-        certs.push(cert);
-        Certificate::new(certs)
+    /// Our certificates and raw public keys. `None` in PSK-only mode.
+    pub fn certificate_auth(&self) -> Option<&CertificateAuth> {
+        match &self.auth {
+            AuthMode::Certificate(auth) => Some(auth),
+            AuthMode::Psk => None,
+        }
     }
 
-    /// Serialize client certificate for authentication.
-    ///
-    /// Same invariant as [`Self::get_client_certificate`]: cert-mode only.
-    pub fn serialize_client_certificate(&self, output: &mut Buf) {
-        let cert = self.get_client_certificate();
-        let AuthMode::Certificate { certificate, .. } = &self.auth else {
-            panic!("serialize_client_certificate called in PSK mode");
-        };
-        cert.serialize(certificate, output);
+    /// Mutable access to our certificates and raw public keys.
+    pub fn certificate_auth_mut(&mut self) -> Option<&mut CertificateAuth> {
+        match &mut self.auth {
+            AuthMode::Certificate(auth) => Some(auth),
+            AuthMode::Psk => None,
+        }
     }
 
-    /// Sign the provided data using the client's private key.
+    /// Whether the peer's Certificate message has a raw public key.
+    pub fn peer_has_raw_public_key(&self) -> bool {
+        let peer_type = self.certificate_auth().and_then(|auth| auth.peer_type());
+        peer_type == Some(CertificateType::RawPublicKey)
+    }
+
+    fn private_key(&self) -> Option<&dyn crypto::SigningKey> {
+        self.certificate_auth()?.private_key()
+    }
+
+    /// The body of our Certificate message.
+    ///
+    /// PSK handshakes never send one (RFC 4279): the state machines route around it.
+    pub fn serialize_certificate(&self, output: &mut Buf) -> Result<(), CryptoError> {
+        let auth = self
+            .certificate_auth()
+            .ok_or(CryptoError::NoPrivateKeyConfigured)?;
+        auth.serialize_certificate(output);
+        Ok(())
+    }
+
+    /// Sign the provided data using the private key of the type that the two ends agreed on.
     /// Returns an error if no private key is configured (PSK-only mode).
     pub fn sign_data(
         &mut self,
@@ -452,9 +457,10 @@ impl CryptoContext {
         hash_alg: HashAlgorithm,
         out: &mut Buf,
     ) -> Result<(), CryptoError> {
-        let AuthMode::Certificate { private_key, .. } = &mut self.auth else {
-            return Err(CryptoError::NoPrivateKeyConfigured);
-        };
+        let private_key = self
+            .certificate_auth_mut()
+            .and_then(|auth| auth.private_key_mut())
+            .ok_or(CryptoError::NoPrivateKeyConfigured)?;
         private_key.sign(data, hash_alg, out)
     }
 
@@ -548,31 +554,23 @@ impl CryptoContext {
         Ok(keying_material)
     }
 
-    /// Signature algorithm for the configured private key.
-    /// Returns None in PSK-only mode.
+    /// Signature algorithm of the private key in use.
+    /// Returns None in PSK-only mode, and before the two ends agreed on a type.
     pub fn signature_algorithm(&self) -> Option<SignatureAlgorithm> {
-        match &self.auth {
-            AuthMode::Certificate { private_key, .. } => Some(private_key.algorithm()),
-            AuthMode::Psk => None,
-        }
+        self.private_key().map(|key| key.algorithm())
     }
 
-    /// Default hash algorithm for the configured private key.
-    /// Returns None in PSK-only mode.
+    /// Default hash algorithm of the private key in use.
+    /// Returns None in PSK-only mode, and before the two ends agreed on a type.
     pub fn private_key_default_hash_algorithm(&self) -> Option<HashAlgorithm> {
-        match &self.auth {
-            AuthMode::Certificate { private_key, .. } => Some(private_key.hash_algorithm()),
-            AuthMode::Psk => None,
-        }
+        self.private_key().map(|key| key.hash_algorithm())
     }
 
-    /// Hash algorithms the configured private key can sign with.
-    /// Returns an empty slice in PSK-only mode.
+    /// Hash algorithms the private key in use can sign with.
+    /// Returns an empty slice in PSK-only mode, and before the two ends agreed on a type.
     pub fn private_key_supported_hash_algorithms(&self) -> &[HashAlgorithm] {
-        match &self.auth {
-            AuthMode::Certificate { private_key, .. } => private_key.supported_hash_algorithms(),
-            AuthMode::Psk => &[],
-        }
+        self.private_key()
+            .map_or(&[], |key| key.supported_hash_algorithms())
     }
 
     /// Create a hash context for the given algorithm
@@ -594,17 +592,11 @@ impl CryptoContext {
         Some((CurveType::NamedCurve, ke.group()))
     }
 
-    /// Check if the client's private key is compatible with a given cipher suite.
+    /// Check if what we have to authenticate with is compatible with a given cipher suite.
     pub fn is_cipher_suite_compatible(&self, cipher_suite: Dtls12CipherSuite) -> bool {
-        match (&self.auth, cipher_suite.signature_algorithm()) {
-            // Certificate-based suite needs a matching private key
-            (AuthMode::Certificate { private_key, .. }, Some(sig_alg)) => {
-                sig_alg == private_key.algorithm()
-            }
-            // PSK suite is only compatible in PSK mode
-            (AuthMode::Psk, None) => true,
-            // Mismatch: cert context + PSK suite, or PSK context + cert suite
-            _ => false,
+        match &self.auth {
+            AuthMode::Certificate(auth) => auth.is_cipher_suite_compatible(cipher_suite),
+            AuthMode::Psk => cipher_suite.signature_algorithm().is_none(),
         }
     }
 
@@ -618,21 +610,29 @@ impl CryptoContext {
         self.server_write_iv
     }
 
-    /// Verify a DigitallySigned structure against a certificate's public key.
+    /// Verify a DigitallySigned structure against the public key of the peer, which is in its
+    /// certificate, or is all that it sent (RFC 7250).
     pub fn verify_signature(
         &self,
-        data: &Buf,
+        data: &[u8],
         signature: &DigitallySigned,
         signature_buf: &[u8],
-        cert_der: &[u8],
+        peer: &[u8],
     ) -> Result<(), CryptoError> {
-        self.provider().signature_verification.verify_signature(
-            cert_der,
-            data,
-            signature.signature(signature_buf),
-            signature.algorithm.hash,
-            signature.algorithm.signature,
-        )
+        let verifier = self.provider().signature_verification;
+        let sig = signature.signature(signature_buf);
+        let algorithm = signature.algorithm;
+        if self.peer_has_raw_public_key() {
+            verifier.verify_signature_with_public_key(
+                peer,
+                data,
+                sig,
+                algorithm.hash,
+                algorithm.signature,
+            )
+        } else {
+            verifier.verify_signature(peer, data, sig, algorithm.hash, algorithm.signature)
+        }
     }
 }
 
@@ -644,15 +644,7 @@ mod tests {
     #[cfg(feature = "rcgen")]
     fn cert_auth_mode(config: &Config) -> AuthMode {
         let cert = crate::certificate::generate_self_signed_certificate().expect("generate cert");
-        let private_key = config
-            .crypto_provider()
-            .key_provider
-            .load_private_key(&cert.private_key)
-            .expect("parse key");
-        AuthMode::Certificate {
-            certificate: cert.certificate,
-            private_key,
-        }
+        AuthMode::Certificate(Box::new(CertificateAuth::new(cert, config, "Client")))
     }
 
     #[test]

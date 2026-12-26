@@ -63,6 +63,13 @@
 //! application is responsible for validating the peer certificate according to
 //! your policy (fingerprint, chain building, name/EKU checks, pinning, etc.).
 //!
+//! ## Raw public keys
+//! `Dtls::new_12_with_credentials` is a DTLS 1.2 endpoint with a raw
+//! public key ([RFC 7250]), a certificate, or both. The two ends agree on what each of them shows.
+//! Your `PeerVerifier` decides whether to trust the peer, during the handshake:
+//! it only ends as connected if the verifier trusts the peer, and the peer proved that it has the
+//! private key. The default verifier methods trust nobody.
+//!
 //! ## Sans‑IO integration model
 //! Drive the engine with three calls:
 //! - [`Dtls::handle_packet`][handle_packet] — feed an entire
@@ -79,6 +86,7 @@
 //! - `Timeout(Instant)`: schedule a timer and call `handle_timeout` at/after it
 //! - `Connected`: handshake complete
 //! - `PeerCert(&[u8])`: peer leaf certificate (DER) — validate in your app
+//! - `PeerRawPublicKey(&[u8])`: raw public key of the peer (DER), which your `PeerVerifier` trusts
 //! - `KeyingMaterial(KeyingMaterial, SrtpProfile)`: DTLS‑SRTP export
 //! - `ApplicationData(&[u8])`: plaintext received from peer
 //! - `CloseNotify`: peer sent a `close_notify` alert (graceful shutdown)
@@ -247,6 +255,7 @@
 //! [output]: https://docs.rs/dimpl/latest/dimpl/enum.Output.html
 //! [RFC 5764]: https://www.rfc-editor.org/rfc/rfc5764
 //! [RFC 7714]: https://www.rfc-editor.org/rfc/rfc7714
+//! [RFC 7250]: https://www.rfc-editor.org/rfc/rfc7250
 //! [RFC 7627]: https://www.rfc-editor.org/rfc/rfc7627
 //!
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -305,6 +314,9 @@ pub use error::{
 
 mod config;
 pub use config::{Config, ConfigBuilder, Psk, PskResolver};
+
+mod credentials;
+pub use credentials::{CertificateType, Credentials, PeerRejected, PeerVerifier};
 
 #[cfg(feature = "rcgen")]
 pub mod certificate;
@@ -528,6 +540,32 @@ impl Dtls {
         let now = now.into();
         let inner = Inner::Server12(Server12::new(config, certificate, now));
         Dtls { inner: Some(inner) }
+    }
+
+    /// Create a new DTLS 1.2 instance with [`Credentials`], in the server role.
+    ///
+    /// Call [`set_active(true)`](Self::set_active) to switch to client
+    /// before the handshake begins.
+    ///
+    /// The credentials say whom to trust, so [`Output::Connected`] means that the peer is
+    /// trusted and has proved that it has the private key. What it showed of itself comes
+    /// before, in [`Output::PeerCert`] or [`Output::PeerRawPublicKey`]. A server with
+    /// [`require_client_certificate`](ConfigBuilder::require_client_certificate) set to
+    /// `false` does not ask, and then neither comes.
+    ///
+    /// If the peer is refused, the call that found out returns an error. The alert that tells
+    /// the peer is then still to be sent: poll once more until [`Output::Timeout`].
+    ///
+    /// Fails if a private key cannot be read, and if there is no key and no certificate.
+    pub fn new_12_with_credentials(
+        config: Arc<Config>,
+        credentials: Credentials,
+        now: impl Into<Instant>,
+    ) -> Result<Self, Error> {
+        let server = Server12::with_credentials(config, credentials, now.into())?;
+        Ok(Dtls {
+            inner: Some(Inner::Server12(server)),
+        })
     }
 
     /// Create a new DTLS 1.2 PSK-only instance (no certificate).
@@ -1004,6 +1042,11 @@ pub enum Output<'a> {
     /// Applications must validate this certificate independently (chain,
     /// name/EKU checks, pinning, etc.).
     PeerCert(&'a [u8]),
+    /// The peer's raw public key (RFC 7250), which is a SubjectPublicKeyInfo in DER.
+    ///
+    /// Only [`Dtls::new_12_with_credentials`] has these. The [`PeerVerifier`] trusts this key,
+    /// and the peer has its private key.
+    PeerRawPublicKey(&'a [u8]),
     /// Extracted DTLS-SRTP keying material and selected SRTP profile.
     KeyingMaterial(KeyingMaterial, SrtpProfile),
     /// Received application data plaintext.
@@ -1020,6 +1063,7 @@ impl fmt::Debug for Output<'_> {
             Self::Timeout(v) => write!(f, "Timeout({:?})", v),
             Self::Connected => write!(f, "Connected"),
             Self::PeerCert(v) => write!(f, "PeerCert({})", v.len()),
+            Self::PeerRawPublicKey(v) => write!(f, "PeerRawPublicKey({})", v.len()),
             Self::KeyingMaterial(v, p) => write!(f, "KeyingMaterial({}, {:?})", v.len(), p),
             Self::ApplicationData(v) => write!(f, "ApplicationData({})", v.len()),
             Self::CloseNotify => write!(f, "CloseNotify"),

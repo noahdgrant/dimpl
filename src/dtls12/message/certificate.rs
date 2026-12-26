@@ -12,10 +12,6 @@ pub struct Certificate {
 }
 
 impl Certificate {
-    pub fn new(certificate_list: ArrayVec<Asn1Cert, 32>) -> Self {
-        Certificate { certificate_list }
-    }
-
     pub fn parse(input: &[u8], base_offset: usize) -> IResult<&[u8], Certificate> {
         let original_input = input;
         let (input, total_len) = be_u24(input)?;
@@ -38,6 +34,18 @@ impl Certificate {
             rest = new_rest;
         }
 
+        Ok((input, Certificate { certificate_list }))
+    }
+
+    /// Parse the body with a raw public key, which has a length and no list (RFC 7250, section 3).
+    ///
+    /// A length of zero becomes an empty list: a client without a suitable key sends that.
+    pub fn parse_raw_public_key(input: &[u8], base_offset: usize) -> IResult<&[u8], Certificate> {
+        let (input, public_key) = Asn1Cert::parse(input, base_offset)?;
+        let certificate_list = Some(public_key)
+            .filter(|key| !key.0.is_empty())
+            .into_iter()
+            .collect();
         Ok((input, Certificate { certificate_list }))
     }
 
@@ -80,6 +88,18 @@ mod tests {
         let mut serialized = Buf::new();
         parsed.serialize(MESSAGE, &mut serialized);
         assert_eq!(&*serialized, MESSAGE);
+    }
+
+    #[test]
+    fn raw_public_key_is_not_in_a_list() {
+        let (rest, parsed) =
+            Certificate::parse_raw_public_key(&[0, 0, 2, 5, 6], 0).expect("a public key");
+        assert!(rest.is_empty());
+        assert_eq!(parsed.certificate_list[..], [Asn1Cert(3..5)]);
+
+        let (_, parsed) = Certificate::parse_raw_public_key(&[0, 0, 0], 0).expect("no key");
+        assert!(parsed.certificate_list.is_empty());
+        assert!(Certificate::parse_raw_public_key(&[0, 0, 3, 5, 6], 0).is_err());
     }
 
     #[test]

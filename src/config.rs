@@ -391,10 +391,13 @@ impl ConfigBuilder {
     /// * Packets that lead to nothing make it keep up to 2 times the limit, and
     ///   3 times with `new_auto`. The peak is 3 and 4 times the limit.
     /// * A forged flight of DTLS 1.2, with messages that each fill the limit,
-    ///   makes it keep up to 5 times the limit. The peak is 6 times the limit.
+    ///   makes it keep up to 5 times the limit with pre-shared keys. The peak is
+    ///   6 times the limit. With certificates or raw public keys it keeps up to 6
+    ///   times the limit and the peak is 9 times.
     ///
     /// These were measured, without the packet that is being handled, and with
-    /// 1 KiB more at most for what does not grow with the limit.
+    /// 1 KiB more at most for what does not grow with the limit. It is 3 KiB for
+    /// a server that takes certificates or raw public keys.
     ///
     /// The largest flight of the peer must fit, with some hundred bytes more
     /// for each packet. A small device that only uses pre-shared keys can do

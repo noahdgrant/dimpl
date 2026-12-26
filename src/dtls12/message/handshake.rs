@@ -115,11 +115,13 @@ impl Handshake {
         self.body.serialize(source_buf, output);
     }
 
+    /// `raw_public_key` is whether a Certificate message has one, and no certificates.
     #[allow(private_interfaces)]
     pub fn defragment<'b>(
         mut iter: impl Iterator<Item = (&'b HandshakeFragment, &'b [u8])>,
         buffer: &mut Buf,
         cipher_suite: Option<Dtls12CipherSuite>,
+        raw_public_key: bool,
         transcript: Option<&mut Buf>,
     ) -> Result<Handshake, crate::InternalError> {
         buffer.clear();
@@ -155,14 +157,20 @@ impl Handshake {
             return Err(crate::InternalError::parse_incomplete());
         }
 
-        let (rest, body) =
-            match Body::parse(buffer, 0, first_handshake.header.msg_type, cipher_suite) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    mark_handled(handled);
-                    return Err(err.into());
-                }
-            };
+        let msg_type = first_handshake.header.msg_type;
+        let parsed = if raw_public_key && msg_type == MessageType::Certificate {
+            Certificate::parse_raw_public_key(buffer, 0)
+                .map(|(rest, certificate)| (rest, Body::Certificate(certificate)))
+        } else {
+            Body::parse(buffer, 0, msg_type, cipher_suite)
+        };
+        let (rest, body) = match parsed {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                mark_handled(handled);
+                return Err(err.into());
+            }
+        };
 
         if !rest.is_empty()
             && first_handshake
@@ -647,6 +655,7 @@ mod tests {
                 fragments.iter().map(|h| (h, body)),
                 &mut buffer,
                 None,
+                false,
                 Some(&mut transcript),
             );
             assert_eq!(result.is_ok(), accepted, "{kind:?}: {body:02x?}");
@@ -862,6 +871,7 @@ mod tests {
             fragments.iter().map(|h| (h, &buffer[..])),
             &mut defragmented_buffer,
             None,
+            false,
             None,
         )
         .unwrap();
@@ -907,6 +917,7 @@ mod tests {
             std::iter::once((&handshake, body.as_slice())),
             &mut defragmented_buffer,
             None,
+            false,
             Some(&mut transcript),
         );
 
@@ -975,6 +986,7 @@ mod tests {
                         fragments.iter().map(|h| (h, body.as_slice())),
                         &mut buffer,
                         None,
+                        false,
                         Some(&mut transcript),
                     );
                     assert_eq!(result.is_ok(), accepted, "extension {kind}");
@@ -1015,6 +1027,7 @@ mod tests {
             [(&handshake, source.as_slice()), (&decoy, source.as_slice())].into_iter(),
             &mut defragmented_buffer,
             None,
+            false,
             None,
         )
         .unwrap();
@@ -1043,6 +1056,7 @@ mod tests {
             std::iter::once((&handshake, body.as_slice())),
             &mut defragmented_buffer,
             None,
+            false,
             Some(&mut transcript),
         );
 

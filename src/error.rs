@@ -3,6 +3,7 @@
 use core::fmt;
 
 use crate::SrtpProfile;
+use crate::credentials::PeerRejected;
 use crate::dtls12::message::Dtls12CipherSuite;
 use crate::types::CompressionMethod;
 use crate::types::Dtls13CipherSuite;
@@ -419,6 +420,14 @@ pub enum CertificateError {
     UnsupportedEcCurve,
     /// A certificate had an invalid subject public key.
     InvalidSubjectPublicKey,
+    /// The [`Credentials`](crate::Credentials) have no key and no certificate.
+    NoCredentials,
+    /// The two ends support no type of certificate or key in common (RFC 7250).
+    NoCommonCertificateType,
+    /// The server selected a type of certificate or key that the client did not offer.
+    CertificateTypeNotOffered,
+    /// The [`PeerVerifier`](crate::PeerVerifier) does not trust the peer.
+    PeerRejected(PeerRejected),
 }
 
 /// Fine-grained reason for an [`Error::SecurityError`].
@@ -1109,6 +1118,12 @@ impl fmt::Display for CertificateError {
             Self::InvalidSubjectPublicKey => {
                 write!(f, "invalid EC subject_public_key bitstring")
             }
+            Self::NoCredentials => write!(f, "credentials without a key or certificate"),
+            Self::NoCommonCertificateType => write!(f, "no common certificate type"),
+            Self::CertificateTypeNotOffered => {
+                write!(f, "server selected a certificate type that was not offered")
+            }
+            Self::PeerRejected(reason) => write!(f, "peer is not trusted: {reason}"),
         }
     }
 }

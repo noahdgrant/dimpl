@@ -112,6 +112,7 @@ pub struct DrainedOutputs {
     pub packets: Vec<Vec<u8>>,
     pub connected: bool,
     pub peer_cert: Option<Vec<u8>>,
+    pub peer_raw_public_key: Option<Vec<u8>>,
     pub keying_material: Option<(Vec<u8>, SrtpProfile)>,
     pub app_data: Vec<Vec<u8>>,
     pub timeout: Option<Instant>,
@@ -127,6 +128,7 @@ pub fn drain_outputs(endpoint: &mut Dtls) -> DrainedOutputs {
             Output::Packet(p) => result.packets.push(p.to_vec()),
             Output::Connected => result.connected = true,
             Output::PeerCert(cert) => result.peer_cert = Some(cert.to_vec()),
+            Output::PeerRawPublicKey(key) => result.peer_raw_public_key = Some(key.to_vec()),
             Output::KeyingMaterial(km, profile) => {
                 result.keying_material = Some((km.to_vec(), profile));
             }
@@ -241,6 +243,11 @@ fn read_u24(bytes: &[u8]) -> usize {
 
 /// The body of an unfragmented ServerKeyExchange in `datagram`, to tamper with in flight.
 pub fn server_key_exchange_body_mut(datagram: &mut [u8]) -> Option<&mut [u8]> {
+    handshake_body_mut(datagram, SERVER_KEY_EXCHANGE)
+}
+
+/// The body of an unfragmented handshake message in `datagram`.
+pub fn handshake_body_mut(datagram: &mut [u8], msg_type: u8) -> Option<&mut [u8]> {
     let mut i = 0usize;
     while i + 13 <= datagram.len() {
         let ctype = datagram[i];
@@ -259,7 +266,7 @@ pub fn server_key_exchange_body_mut(datagram: &mut [u8]) -> Option<&mut [u8]> {
                 if body + frag_len > rec_end {
                     break;
                 }
-                if datagram[h] == SERVER_KEY_EXCHANGE && frag_offset == 0 && frag_len == msg_len {
+                if datagram[h] == msg_type && frag_offset == 0 && frag_len == msg_len {
                     return Some(&mut datagram[body..body + frag_len]);
                 }
                 h = body + frag_len;
@@ -292,4 +299,20 @@ pub fn client_error_with_tampered_server(
         }
     }
     None
+}
+
+/// A new P-256 key: the SubjectPublicKeyInfo of its public key, and its private key (PKCS#8).
+pub fn raw_key_pair() -> (Vec<u8>, Vec<u8>) {
+    // The SubjectPublicKeyInfo of an uncompressed point on P-256 (RFC 5480), up to the point
+    const PREFIX: [u8; 26] = [
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+
+    let config = Config::default();
+    let keys = config.crypto_provider().key_provider;
+    let scheme = dimpl::crypto::SignatureScheme::ECDSA_SECP256R1_SHA256;
+    let key = keys.generate_signing_key(scheme).expect("generate key");
+    let public_key = [&PREFIX[..], &key.public_key].concat();
+    (public_key, key.private_key.clone())
 }

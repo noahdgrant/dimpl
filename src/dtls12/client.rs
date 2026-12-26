@@ -24,12 +24,13 @@ use crate::auto::HybridClientHello;
 use crate::buffer::{Buf, ToBuf};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Server;
+use crate::dtls12::auth::{CertificateAuth, Refusal};
 use crate::dtls12::context::AuthMode;
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::{Body, CipherSuiteVec, ClientHello, ClientKeyExchange};
 use crate::dtls12::message::{ClientEcdhePskKeys, ClientPskKeys, ServerKeyExchangeParams};
 use crate::dtls12::message::{CompressionMethod, ContentType, Cookie, CurveType};
-use crate::dtls12::message::{DigitallySigned, Dtls12CipherSuite};
+use crate::dtls12::message::{DigitallySigned, Dtls12CipherSuite, SelectedTypes};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
 use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
 use crate::timer::HandshakeTimers;
@@ -66,13 +67,19 @@ pub struct Client {
     /// Server random. Set by ServerHello.
     server_random: Option<Random>,
 
-    /// Server certificates
+    /// The types of certificate or key that the server selected in its ServerHello
+    certificate_types: SelectedTypes,
+
+    /// Server certificates, or its raw public key
     server_certificates: Vec<Buf>,
 
     /// Buffer for defragmenting handshakes
     defragment_buffer: Buf,
 
-    /// Whether we requested a CertificateVerify
+    /// Whether the server asked for a certificate, so that we send a Certificate message
+    certificate_requested: bool,
+
+    /// Whether we send a CertificateVerify: we have what the server asked for
     certificate_verify: bool,
 
     /// Captured session hash for Extended Master Secret (RFC 7627)
@@ -92,6 +99,7 @@ pub struct Client {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LocalEvent {
     PeerCert,
+    PeerRawPublicKey,
     Connected,
     KeyingMaterial(ArrayVec<u8, 88>, SrtpProfile),
 }
@@ -118,8 +126,10 @@ impl Client {
             extension_data,
             negotiated_srtp_profile: None,
             server_random: None,
+            certificate_types: SelectedTypes::default(),
             server_certificates: Vec::with_capacity(3),
             defragment_buffer,
+            certificate_requested: false,
             certificate_verify: false,
             captured_session_hash: None,
             last_now: now,
@@ -144,23 +154,8 @@ impl Client {
         now: Instant,
         timers: HandshakeTimers,
     ) -> Client {
-        assert!(
-            !certificate.certificate.is_empty(),
-            "Client certificate cannot be empty"
-        );
-        // unwrap: malformed private_key bytes are a programmer error from the
-        // caller who constructed DtlsCertificate; panic matches the prior
-        // CryptoContext::new behavior which also panicked on empty/invalid
-        // key material.
-        let private_key = config
-            .crypto_provider()
-            .key_provider
-            .load_private_key(&certificate.private_key)
-            .expect("Failed to parse client private key");
-        let auth = AuthMode::Certificate {
-            certificate: certificate.certificate,
-            private_key,
-        };
+        let auth = CertificateAuth::new(certificate, &config, "Client");
+        let auth = AuthMode::Certificate(Box::new(auth));
         let mut engine = Engine::new(config, auth);
         engine.set_client(true);
         engine.inject_hybrid_client_hello(&hybrid.handshake_fragment, timers);
@@ -177,8 +172,10 @@ impl Client {
             extension_data,
             negotiated_srtp_profile: None,
             server_random: None,
+            certificate_types: SelectedTypes::default(),
             server_certificates: Vec::with_capacity(3),
             defragment_buffer,
+            certificate_requested: false,
             certificate_verify: false,
             captured_session_hash: None,
             last_now: now,
@@ -304,8 +301,28 @@ impl Client {
     }
 }
 
+/// The states that only a client with certificates or raw public keys comes to.
+///
+/// They are called through a pointer that only [`CertificateAuth`] has. So a program that makes
+/// none, as with [`PskClient`](crate::PskClient), does not contain them.
+pub type CertificateStates = fn(State, &mut Client) -> Result<State, InternalError>;
+
+pub(super) fn certificate_states(
+    state: State,
+    client: &mut Client,
+) -> Result<State, InternalError> {
+    match state {
+        State::AwaitCertificate => state.await_certificate(client),
+        State::AwaitServerKeyExchange => state.await_server_key_exchange_ecdhe(client),
+        State::AwaitCertificateRequest => state.await_certificate_request(client),
+        State::SendCertificate => state.send_certificate(client),
+        State::SendCertificateVerify => state.send_certificate_verify(client),
+        _ => unreachable!("not a state for certificates: {state:?}"),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+pub enum State {
     SendClientHello,
     AwaitHelloVerifyRequest,
     AwaitServerHello,
@@ -353,13 +370,13 @@ impl State {
             State::SendClientHello => self.send_client_hello(client),
             State::AwaitHelloVerifyRequest => self.await_hello_verify_request(client),
             State::AwaitServerHello => self.await_server_hello(client),
-            State::AwaitCertificate => self.await_certificate(client),
+            State::AwaitCertificate => self.with_certificates(client),
             State::AwaitServerKeyExchange => self.await_server_key_exchange(client),
-            State::AwaitCertificateRequest => self.await_certificate_request(client),
+            State::AwaitCertificateRequest => self.with_certificates(client),
             State::AwaitServerHelloDone => self.await_server_hello_done(client),
-            State::SendCertificate => self.send_certificate(client),
+            State::SendCertificate => self.with_certificates(client),
             State::SendClientKeyExchange => self.send_client_key_exchange(client),
-            State::SendCertificateVerify => self.send_certificate_verify(client),
+            State::SendCertificateVerify => self.with_certificates(client),
             State::SendChangeCipherSpec => self.send_change_cipher_spec(client),
             State::SendFinished => self.send_finished(client),
             State::AwaitChangeCipherSpec => self.await_change_cipher_spec(client),
@@ -368,6 +385,14 @@ impl State {
             State::AwaitApplicationData => self.await_application_data(client),
             State::Closed => Ok(self),
         }
+    }
+
+    fn with_certificates(self, client: &mut Client) -> Result<Self, InternalError> {
+        let auth = client.engine.crypto_context().certificate_auth();
+        let auth = auth.ok_or(Error::CryptoError(
+            crate::CryptoError::NoPrivateKeyConfigured,
+        ))?;
+        (auth.client_states)(self, client)
     }
 
     fn send_client_hello(self, client: &mut Client) -> Result<Self, InternalError> {
@@ -531,6 +556,7 @@ impl State {
         client.engine.set_cipher_suite(cs);
         client.session_id = Some(server_hello.session_id);
         client.server_random = Some(server_hello.random);
+        client.certificate_types = server_hello.certificate_types();
 
         let Some(extensions) = &server_hello.extensions else {
             return Err((Error::IncompleteServerHello).into());
@@ -572,6 +598,15 @@ impl State {
     }
 
     fn await_certificate(self, client: &mut Client) -> Result<Self, InternalError> {
+        // The type that the server selected says how to read its Certificate message.
+        let chosen = client.certificate_types;
+        if let Some(auth) = client.engine.crypto_context_mut().certificate_auth_mut()
+            && auth.peer_type().is_none()
+            && let Err(refusal) = auth.take_server_choice(chosen)
+        {
+            return refuse(client, refusal);
+        }
+
         let maybe = client
             .engine
             .next_handshake(MessageType::Certificate, &mut client.defragment_buffer)?;
@@ -613,6 +648,15 @@ impl State {
             client.server_certificates.push(cert_data.to_buf());
         }
 
+        // Ask whether to trust the server. That it has the private key is checked next.
+        let auth = client.engine.crypto_context().certificate_auth();
+        let auth = auth.ok_or(Error::CryptoError(
+            crate::CryptoError::NoPrivateKeyConfigured,
+        ))?;
+        if let Err(refusal) = auth.verify_peer(&client.server_certificates) {
+            return refuse(client, refusal);
+        }
+
         Ok(Self::AwaitServerKeyExchange)
     }
 
@@ -624,7 +668,7 @@ impl State {
         match cipher_suite.as_key_exchange_algorithm() {
             KeyExchangeAlgorithm::PSK => self.await_server_key_exchange_psk(client),
             KeyExchangeAlgorithm::ECDHE_PSK => self.await_server_key_exchange_ecdhe_psk(client),
-            _ => self.await_server_key_exchange_ecdhe(client),
+            _ => self.with_certificates(client),
         }
     }
 
@@ -760,8 +804,8 @@ impl State {
 
         // Process the server key exchange parameters
         // We already have the curve and public key extracted
-        let kx_buf = client.engine.pop_buffer();
-        let shared_secret = client.engine.pop_buffer();
+        let kx_buf = Buf::new();
+        let shared_secret = Buf::new();
         client
             .engine
             .crypto_context_mut()
@@ -868,8 +912,8 @@ impl State {
         // Hint is informational only; we don't use it for PSK lookup currently
 
         let public_key = &client.defragment_buffer[public_key_range];
-        let kx_buf = client.engine.pop_buffer();
-        let shared_secret = client.engine.pop_buffer();
+        let kx_buf = Buf::new();
+        let shared_secret = Buf::new();
         client
             .engine
             .crypto_context_mut()
@@ -903,14 +947,20 @@ impl State {
             unreachable!()
         };
 
+        client.certificate_requested = true;
+
         // Check that the hash algorithm that is default fo the PrivateKey in use
         // is one of the supported by the CertificateRequest
-        // unwrap: CertificateRequest only received for certificate-based suites
         let hash_algorithm = client
             .engine
             .crypto_context()
-            .private_key_default_hash_algorithm()
-            .unwrap();
+            .private_key_default_hash_algorithm();
+        let Some(hash_algorithm) = hash_algorithm else {
+            // The server asked for a type that we do not have. It decides what an empty
+            // Certificate message means.
+            debug!("Received CertificateRequest for a type of certificate we do not have");
+            return Ok(Self::AwaitServerHelloDone);
+        };
 
         if !cr.supports_hash_algorithm(hash_algorithm) {
             return Err(Error::CertificateError(
@@ -963,12 +1013,15 @@ impl State {
             .into());
         }
 
-        // Send the server certificate as an event
-        if !client.server_certificates.is_empty() {
-            client.local_events.push_back(LocalEvent::PeerCert);
-        }
+        // Send the server certificate or key as an event
+        let event = if client.engine.crypto_context().peer_has_raw_public_key() {
+            LocalEvent::PeerRawPublicKey
+        } else {
+            LocalEvent::PeerCert
+        };
+        client.local_events.push_back(event);
 
-        if client.certificate_verify {
+        if client.certificate_requested {
             Ok(Self::SendCertificate)
         } else {
             Ok(Self::SendClientKeyExchange)
@@ -993,7 +1046,7 @@ impl State {
         trace!("Sending ClientKeyExchange");
 
         // Start/restart flight timer only if this flight did not start with Certificate
-        if !client.certificate_verify {
+        if !client.certificate_requested {
             client.engine.flight_begin(5);
         }
 
@@ -1013,7 +1066,7 @@ impl State {
         ))?;
 
         let suite_hash = cipher_suite.hash_algorithm();
-        let mut buf = client.engine.pop_buffer();
+        let mut buf = Buf::new();
         client.engine.transcript_hash(suite_hash, &mut buf);
         client.captured_session_hash = Some(buf);
 
@@ -1324,6 +1377,13 @@ impl State {
     }
 }
 
+/// End the handshake, and tell the server why.
+fn refuse<T>(client: &mut Client, refusal: Refusal) -> Result<T, InternalError> {
+    client.state = State::Closed;
+    client.engine.abort_with_alert(refusal.alert)?;
+    Err(Error::CertificateError(refusal.error).into())
+}
+
 fn handshake_create_client_hello(
     body: &mut Buf,
     engine: &mut Engine,
@@ -1353,6 +1413,9 @@ fn handshake_create_client_hello(
     let mut compression_methods = ArrayVec::new();
     compression_methods.push(CompressionMethod::Null);
 
+    let auth = engine.crypto_context().certificate_auth();
+    let extra = auth.map_or(&[][..], |auth| auth.client_hello_extensions());
+
     // Create ClientHello with all required extensions
     let client_hello = ClientHello::new(
         client_version,
@@ -1362,7 +1425,7 @@ fn handshake_create_client_hello(
         cipher_suites,
         compression_methods,
     )
-    .with_extensions(extension_data, engine.config());
+    .with_extensions(extension_data, engine.config(), extra);
 
     client_hello.serialize(extension_data, body);
     Ok(())
@@ -1386,8 +1449,9 @@ fn check_group_offered(client: &Client, group: NamedGroup) -> Result<(), Error> 
 
 fn handshake_create_certificate(body: &mut Buf, engine: &mut Engine) -> Result<(), Error> {
     let crypto = engine.crypto_context();
-    crypto.serialize_client_certificate(body);
-    Ok(())
+    crypto
+        .serialize_certificate(body)
+        .map_err(Error::CryptoError)
 }
 
 fn handshake_create_client_key_exchange(body: &mut Buf, engine: &mut Engine) -> Result<(), Error> {
@@ -1522,13 +1586,16 @@ impl LocalEvent {
         peer_certs: &[Buf],
     ) -> Result<Output<'a>, (Self, usize)> {
         match self {
-            LocalEvent::PeerCert => {
+            LocalEvent::PeerCert | LocalEvent::PeerRawPublicKey => {
                 let l = peer_certs[0].len();
                 if l > buf.len() {
                     return Err((self, l));
                 }
                 buf[..l].copy_from_slice(&peer_certs[0]);
-                Ok(Output::PeerCert(&buf[..l]))
+                Ok(match self {
+                    LocalEvent::PeerCert => Output::PeerCert(&buf[..l]),
+                    _ => Output::PeerRawPublicKey(&buf[..l]),
+                })
             }
             LocalEvent::Connected => Ok(Output::Connected),
             LocalEvent::KeyingMaterial(m, profile) => {
@@ -1585,18 +1652,8 @@ mod tests {
         );
         let cert =
             crate::certificate::generate_self_signed_certificate().expect("client certificate");
-        let private_key = config
-            .crypto_provider()
-            .key_provider
-            .load_private_key(&cert.private_key)
-            .expect("client private key");
-        let engine = Engine::new(
-            config,
-            AuthMode::Certificate {
-                certificate: cert.certificate,
-                private_key,
-            },
-        );
+        let auth = CertificateAuth::new(cert, &config, "Client");
+        let engine = Engine::new(config, AuthMode::Certificate(Box::new(auth)));
         let mut client = Client::new_with_engine(engine, Instant::now());
         let mut body = vec![0xfe, 0xfd];
         body.extend_from_slice(&[0; 32]);
@@ -1730,5 +1787,84 @@ mod tests {
                 crate::SecurityError::ServerFinishedVerificationFailed
             ))
         );
+    }
+
+    /// A client that leaves out a part of its flight, and is right about all else.
+    #[cfg(feature = "rcgen")]
+    fn handshake_with_client(states: CertificateStates) -> (Client, Server) {
+        let now = Instant::now();
+        let config = Arc::new(Config::default());
+        let certificate =
+            || crate::certificate::generate_self_signed_certificate().expect("certificate");
+        let mut auth = CertificateAuth::new(certificate(), &config, "Client");
+        auth.client_states = states;
+        let auth = AuthMode::Certificate(Box::new(auth));
+        let mut client = Client::new_with_engine(Engine::new(Arc::clone(&config), auth), now);
+        let mut server = Server::new(config, certificate(), now);
+        client.handle_timeout(now).expect("start client");
+        server.handle_timeout(now).expect("start server");
+
+        let mut buffer = [0; 2048];
+        loop {
+            let mut idle = true;
+            while !matches!(client.poll_output(&mut buffer), Output::Timeout(_)) {
+                idle = false;
+                if let Some(length) = record_length(&buffer) {
+                    let _ = server.handle_packet(&buffer[..length]);
+                }
+                buffer.fill(0);
+            }
+            while !matches!(server.poll_output(&mut buffer), Output::Timeout(_)) {
+                idle = false;
+                if let Some(length) = record_length(&buffer) {
+                    let _ = client.handle_packet(&buffer[..length]);
+                }
+                buffer.fill(0);
+            }
+            if idle {
+                return (client, server);
+            }
+        }
+    }
+
+    /// The length of the datagram at the start of `buffer`, which has zeros after it.
+    #[cfg(feature = "rcgen")]
+    fn record_length(buffer: &[u8]) -> Option<usize> {
+        let mut at = 0;
+        while (20..=23).contains(&buffer[at]) && buffer[at + 1] == 0xfe {
+            at += 13 + usize::from(u16::from_be_bytes([buffer[at + 11], buffer[at + 12]]));
+        }
+        (at > 0).then_some(at)
+    }
+
+    #[cfg(feature = "rcgen")]
+    #[test]
+    fn server_waits_for_the_proof_of_the_private_key() {
+        fn honest(state: State, client: &mut Client) -> Result<State, InternalError> {
+            certificate_states(state, client)
+        }
+        fn no_proof(state: State, client: &mut Client) -> Result<State, InternalError> {
+            let next = certificate_states(state, client)?;
+            client.certificate_verify = false;
+            Ok(next)
+        }
+        fn no_certificate(state: State, client: &mut Client) -> Result<State, InternalError> {
+            let next = certificate_states(state, client)?;
+            client.certificate_verify = false;
+            client.certificate_requested = false;
+            Ok(next)
+        }
+
+        let (client, server) = handshake_with_client(honest);
+        assert_eq!(client.state_name(), "AwaitApplicationData");
+        assert_eq!(server.state_name(), "AwaitApplicationData");
+
+        let (client, server) = handshake_with_client(no_proof);
+        assert_eq!(client.state_name(), "AwaitChangeCipherSpec");
+        assert_eq!(server.state_name(), "AwaitCertificateVerify");
+
+        let (client, server) = handshake_with_client(no_certificate);
+        assert_eq!(client.state_name(), "AwaitChangeCipherSpec");
+        assert_eq!(server.state_name(), "AwaitCertificate");
     }
 }

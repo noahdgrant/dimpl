@@ -339,6 +339,21 @@ pub trait SignatureVerifier: CryptoSafe {
         hash_alg: HashAlgorithm,
         sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError>;
+
+    /// Verify a signature on data using a raw public key (RFC 7250), which is a DER-encoded
+    /// SubjectPublicKeyInfo.
+    ///
+    /// The default refuses all, for backends that only support certificates.
+    fn verify_signature_with_public_key(
+        &self,
+        _public_key: &[u8],
+        _data: &[u8],
+        _signature: &[u8],
+        _hash_alg: HashAlgorithm,
+        _sig_alg: SignatureAlgorithm,
+    ) -> Result<(), CryptoError> {
+        Err(CryptoError::UnsupportedPublicKeyAlgorithm)
+    }
 }
 
 /// Allow-list of supported (signature, hash, curve) combinations for
