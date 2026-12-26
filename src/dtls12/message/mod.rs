@@ -79,6 +79,15 @@ impl Dtls12CipherSuite {
     /// ECDHE with PSK authentication, ChaCha20-Poly1305, SHA-256 (RFC 5489, RFC 7905).
     pub const ECDHE_PSK_CHACHA20_POLY1305_SHA256: Self = Self(0xCCAC);
 
+    /// ECDHE with ECDSA authentication, AES-128-CBC, HMAC-SHA256 (RFC 5289). Only for a server that
+    /// must have it: see [`ConfigBuilder::dtls12_cipher_suites`](crate::ConfigBuilder).
+    #[cfg(feature = "cbc")]
+    pub const ECDHE_ECDSA_AES128_CBC_SHA256: Self = Self(0xC023);
+    /// PSK with AES-128-CBC, HMAC-SHA256 (RFC 5487). Only for a server that must have it: see
+    /// [`ConfigBuilder::dtls12_cipher_suites`](crate::ConfigBuilder).
+    #[cfg(feature = "cbc")]
+    pub const PSK_AES128_CBC_SHA256: Self = Self(0x00AE);
+
     /// Convert the 16-bit IANA value to a `Dtls12CipherSuite`.
     pub const fn from_u16(value: u16) -> Self {
         Self(value)
@@ -99,7 +108,12 @@ impl Dtls12CipherSuite {
                 | Self::ECDHE_ECDSA_AES128_CCM_8
                 | Self::PSK_AES128_CCM_8
                 | Self::ECDHE_PSK_CHACHA20_POLY1305_SHA256
-        )
+        ) && !self.is_cbc()
+    }
+
+    /// Whether this is one of the suites with CBC of the `cbc` feature. False without the feature.
+    pub const fn is_cbc(&self) -> bool {
+        cfg!(feature = "cbc") && matches!(self.0, 0xC023 | 0x00AE)
     }
 
     /// Parse a `Dtls12CipherSuite` from network byte order.
@@ -134,6 +148,11 @@ impl Dtls12CipherSuite {
 
             Dtls12CipherSuite::PSK_AES128_CCM_8 => KeyExchangeAlgorithm::PSK,
 
+            #[cfg(feature = "cbc")]
+            Dtls12CipherSuite::ECDHE_ECDSA_AES128_CBC_SHA256 => KeyExchangeAlgorithm::EECDH,
+            #[cfg(feature = "cbc")]
+            Dtls12CipherSuite::PSK_AES128_CBC_SHA256 => KeyExchangeAlgorithm::PSK,
+
             Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256 => {
                 KeyExchangeAlgorithm::ECDHE_PSK
             }
@@ -151,7 +170,7 @@ impl Dtls12CipherSuite {
                 | Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256
                 | Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8
                 | Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256
-        )
+        ) || (self.is_cbc() && !self.is_psk())
     }
 
     /// Whether this cipher suite authenticates with a PSK (Pre-Shared Key) rather than a
@@ -161,7 +180,7 @@ impl Dtls12CipherSuite {
             *self,
             Dtls12CipherSuite::PSK_AES128_CCM_8
                 | Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256
-        )
+        ) || (self.is_cbc() && self.0 == 0x00AE)
     }
 
     /// All supported cipher suites in server preference order.
@@ -173,6 +192,10 @@ impl Dtls12CipherSuite {
             Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8,
             Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256,
             Dtls12CipherSuite::PSK_AES128_CCM_8,
+            #[cfg(feature = "cbc")]
+            Dtls12CipherSuite::ECDHE_ECDSA_AES128_CBC_SHA256,
+            #[cfg(feature = "cbc")]
+            Dtls12CipherSuite::PSK_AES128_CBC_SHA256,
         ]
     }
 
@@ -186,6 +209,8 @@ impl Dtls12CipherSuite {
                 Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
                 Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256,
                 Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8,
+                #[cfg(feature = "cbc")]
+                Dtls12CipherSuite::ECDHE_ECDSA_AES128_CBC_SHA256,
             ],
             _ => panic!("Need either RSA or ECDSA certificate"),
         }
@@ -208,6 +233,7 @@ impl Dtls12CipherSuite {
             | Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8
             | Dtls12CipherSuite::PSK_AES128_CCM_8
             | Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256 => HashAlgorithm::SHA256,
+            _ if self.is_cbc() => HashAlgorithm::SHA256,
             _ => HashAlgorithm::UNKNOWN_DERIVED,
         }
     }
@@ -223,6 +249,8 @@ impl Dtls12CipherSuite {
             | Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8 => Some(SignatureAlgorithm::ECDSA),
             Dtls12CipherSuite::PSK_AES128_CCM_8
             | Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256 => None,
+            _ if self.is_cbc() && self.is_psk() => None,
+            _ if self.is_cbc() => Some(SignatureAlgorithm::ECDSA),
             _ => Some(SignatureAlgorithm::UNKNOWN_DERIVED),
         }
     }
@@ -255,6 +283,12 @@ impl fmt::Debug for Dtls12CipherSuite {
             Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256 => {
                 f.write_str("ECDHE_PSK_CHACHA20_POLY1305_SHA256")
             }
+            #[cfg(feature = "cbc")]
+            Dtls12CipherSuite::ECDHE_ECDSA_AES128_CBC_SHA256 => {
+                f.write_str("ECDHE_ECDSA_AES128_CBC_SHA256")
+            }
+            #[cfg(feature = "cbc")]
+            Dtls12CipherSuite::PSK_AES128_CBC_SHA256 => f.write_str("PSK_AES128_CBC_SHA256"),
             _ => f.debug_tuple("Unknown").field(&self.0).finish(),
         }
     }

@@ -380,8 +380,8 @@ fn refuses_a_suite_that_was_not_offered() {
         SecurityError::ServerSelectedDisallowedCipherSuite(_)
     ));
 
-    // NULL_WITH_NULL_NULL and PSK_WITH_AES_128_CBC_SHA256
-    for suite in [0x0000, 0x00ae] {
+    // NULL_WITH_NULL_NULL and PSK_WITH_AES_128_CBC_SHA
+    for suite in [0x0000, 0x008c] {
         let error = error_for(config, &server_hello(DTLS_1_2, suite, 0, true));
         assert_eq!(error, SecurityError::ServerSelectedUnknownCipherSuite);
     }

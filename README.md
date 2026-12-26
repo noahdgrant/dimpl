@@ -42,11 +42,14 @@ flash: a program that uses it instead of `Dtls` leaves out the servers and DTLS 
 - **PSK cipher suites (TLS 1.2 over DTLS)**
   - `PSK_AES128_CCM_8`
   - `ECDHE_PSK_CHACHA20_POLY1305_SHA256`
+- **CBC cipher suites (TLS 1.2 over DTLS)**: with the `cbc` feature, off by default, and only for servers
+  - `ECDHE_ECDSA_AES128_CBC_SHA256`
+  - `PSK_AES128_CBC_SHA256`
 - **Cipher suites (TLS 1.3 over DTLS)**
   - `TLS_AES_128_GCM_SHA256`
   - `TLS_AES_256_GCM_SHA384`
   - `TLS_CHACHA20_POLY1305_SHA256`
-- **AEAD**: AES‑GCM 128/256, ChaCha20‑Poly1305, AES‑128‑CCM‑8 (no CBC/EtM modes).
+- **AEAD**: AES‑GCM 128/256, ChaCha20‑Poly1305, AES‑128‑CCM‑8.
 - **Key exchange**: ECDHE (P‑256/P‑384), X25519
 - **Post-quantum key exchange**: Both built-in providers support X25519MLKEM768 for DTLS 1.3.
   Explicit DTLS 1.3 clients send their preferred share immediately, fragmenting the ClientHello as needed.
@@ -82,6 +85,15 @@ A client can say which server it wants, by its DNS name (Server Name Indication,
 
 A certificate can come with those that lead to an authority: `Credentials::with_certificate_chain`.
 The `PeerVerifier` gets the whole chain of the peer. dimpl does not check that it leads anywhere.
+
+### CBC cipher suites
+Some servers must have a suite with CBC for old clients, as those of LwM2M do. The `cbc` feature adds
+two, with AES-128 and HMAC-SHA256. They stay off until `ConfigBuilder::dtls12_cipher_suites` names them.
+A server takes any other suite that it has in common with the client first. A client never offers them.
+
+Encrypt-then-MAC ([RFC 7366]) is used if the client offers it. Without it, padding and MAC are checked
+by code with no branch and no memory access that depends on them, against attacks such as Lucky Thirteen
+([RFC 7457], section 2.4). The documentation of `dtls12_cipher_suites` says what that does not promise.
 
 ### Sans‑IO integration model
 Drive the engine with three calls:
@@ -270,6 +282,8 @@ Rust 1.89.0
 [RFC 6066]: https://www.rfc-editor.org/rfc/rfc6066
 [RFC 7250]: https://www.rfc-editor.org/rfc/rfc7250
 [RFC 7627]: https://www.rfc-editor.org/rfc/rfc7627
+[RFC 7366]: https://www.rfc-editor.org/rfc/rfc7366
+[RFC 7457]: https://www.rfc-editor.org/rfc/rfc7457
 
 
 License: MIT OR Apache-2.0

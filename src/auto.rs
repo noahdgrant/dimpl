@@ -116,7 +116,7 @@ impl HybridClientHello {
             .start_exchange_with_rng(kx_buf, config.crypto_provider().secure_random)
             .map_err(Error::CryptoError)?;
 
-        // cipher_suites: 1.3 suites first, then non-PSK DTLS 1.2 suites.
+        // cipher_suites: 1.3 suites first, then non-PSK DTLS 1.2 suites, none with CBC.
         // The DTLS 1.2 fallback (`Client12::new_from_hybrid`) is
         // certificate-auth only and cannot complete a PSK suite.
         let mut suites: ArrayVec<u16, 16> = ArrayVec::new();
@@ -126,7 +126,7 @@ impl HybridClientHello {
         let offers_dtls13 = !suites.is_empty();
         for cs in config
             .dtls12_cipher_suites()
-            .filter(|cs| !cs.suite().is_psk())
+            .filter(|cs| !cs.suite().is_psk() && !cs.suite().is_cbc())
         {
             suites.push(cs.suite().as_u16());
         }

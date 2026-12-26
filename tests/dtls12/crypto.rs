@@ -68,7 +68,9 @@ fn dtls12_all_cipher_suites() {
 
     // Loop over all supported cipher suites and ensure we can connect
     // Skip PSK suites — they require PSK config, not certificate-based interop
-    for &suite in Dtls12CipherSuite::all().iter().filter(|s| !s.is_psk()) {
+    // Skip those with CBC, which a client does not have: tests/cbc.rs is about them
+    let suites = Dtls12CipherSuite::all().iter();
+    for &suite in suites.filter(|s| !s.is_psk() && !s.is_cbc()) {
         eprintln!("Testing suite (dimpl client ↔️ ossl server): {:?}", suite);
 
         run_dimpl_client_vs_ossl_server_for_suite(suite);

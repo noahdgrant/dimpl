@@ -52,14 +52,16 @@ pub struct Engine {
     cipher_suite: Option<Dtls12CipherSuite>,
 
     /// Per-record explicit nonce length, cached from the provider suite at
-    /// `set_cipher_suite` time. 0 for ChaCha20-Poly1305, 8 for AES-GCM.
+    /// `set_cipher_suite` time. 0 for ChaCha20-Poly1305, 8 for AES-GCM, and
+    /// the 16 bytes of the IV for CBC.
     explicit_nonce_len: usize,
 
     /// Minimum length of a protected record's encrypted fragment, cached from
     /// the provider suite. See
     /// [`crate::crypto::SupportedDtls12CipherSuite::min_protected_fragment_len`].
     /// For AEAD suites this is `explicit_nonce + tag`; used both to reject
-    /// short incoming records and to size outgoing record overhead.
+    /// short incoming records and to size outgoing record overhead. For CBC
+    /// suites it is the most that a record can add, with a block of padding.
     min_protected_fragment_len: usize,
 
     /// Cryptographic context for handling encryption/decryption
@@ -213,6 +215,10 @@ impl Engine {
 
     /// Is the given cipher suite allowed by configuration
     pub fn is_cipher_suite_allowed(&self, suite: Dtls12CipherSuite) -> bool {
+        // Those with CBC are for servers only.
+        if self.is_client && suite.is_cbc() {
+            return false;
+        }
         self.config
             .dtls12_cipher_suites()
             .any(|cs| cs.suite() == suite)
@@ -870,7 +876,8 @@ impl Engine {
         // Compute wire length of the record if serialized into a datagram.
         // Record header (13) + handshake/change/app data bytes + per-suite
         // protection overhead (if epoch >= 1). For AEAD suites the protection
-        // overhead equals the min-protected-fragment-len.
+        // overhead equals the min-protected-fragment-len. A CBC suite can add up
+        // to 15 bytes less.
         let overhead = if maybe_suite.is_some() {
             self.min_protected_fragment_len()
         } else {
@@ -904,7 +911,7 @@ impl Engine {
         let length = fragment.len() as u16;
 
         // Handle encryption for epochs >= 1
-        if epoch >= 1 {
+        if epoch >= 1 && !self.encrypt_cbc(content_type, sequence, &mut fragment)? {
             let suite = maybe_suite.expect("cipher suite must be set for encrypted epochs");
 
             // Get the fixed part of the IV
@@ -1188,6 +1195,28 @@ impl Engine {
         }
     }
 
+    /// Protect the content of a record if the suite is one with CBC. False if it is not.
+    #[cfg(feature = "cbc")]
+    fn encrypt_cbc(
+        &mut self,
+        content_type: ContentType,
+        sequence: Sequence,
+        content: &mut Buf,
+    ) -> Result<bool, Error> {
+        let Some(cipher) = self.crypto_context.cbc_cipher(self.is_client) else {
+            return Ok(false);
+        };
+        // The IV must be one that nobody can foresee (RFC 5246, section 6.2.3.2).
+        cipher.encrypt(content_type, sequence, self.rng.random()?, content);
+        Ok(true)
+    }
+
+    #[cfg(not(feature = "cbc"))]
+    #[inline(always)]
+    fn encrypt_cbc(&self, _: ContentType, _: Sequence, _: &mut Buf) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Decrypt data appropriate for the role (client or server)
     pub fn decrypt_data(
         &mut self,
@@ -1260,11 +1289,8 @@ impl Engine {
         // (explicit_nonce + tag) lives on the suite trait; Engine just stores
         // the resolved values for hot-path access.
         let provider_suite = self
-            .crypto_context
-            .provider()
-            .cipher_suites
-            .iter()
-            .find(|cs| cs.suite() == cipher_suite)
+            .config
+            .find_dtls12_cipher_suite(cipher_suite)
             .expect("cipher suite must be in provider");
         self.explicit_nonce_len = provider_suite.explicit_nonce_len();
         self.min_protected_fragment_len = provider_suite.min_protected_fragment_len();
@@ -1533,6 +1559,18 @@ impl RecordHandler for Engine {
         nonce: Nonce,
     ) -> Result<(), Error> {
         Engine::decrypt_data(self, ciphertext, aad, nonce)
+    }
+
+    #[cfg(feature = "cbc")]
+    fn decrypt_cbc(
+        &self,
+        content_type: ContentType,
+        sequence: Sequence,
+        fragment: &mut [u8],
+    ) -> Option<Result<usize, Error>> {
+        let cipher = self.crypto_context.cbc_cipher(!self.is_client)?;
+        let result = cipher.decrypt(content_type, sequence, fragment);
+        Some(result.map_err(Error::CryptoError))
     }
 }
 

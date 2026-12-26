@@ -314,6 +314,7 @@ dependencies = [
  "rand",
  "rcgen",
  "sec1",
+ "sha2",
  "spki",
  "subtle",
  "time",
@@ -326,8 +327,11 @@ dependencies = [
 name = "dimpl-fuzz"
 version = "0.0.0"
 dependencies = [
+ "aes",
  "dimpl",
+ "hmac",
  "libfuzzer-sys",
+ "sha2",
 ]
 
 [[package]]

@@ -274,6 +274,11 @@ impl ClientHello {
                     ExtensionType::ServerCertificateType => {
                         parsed.certificate_types.server = Some(parse_offered(data)?.1);
                     }
+                    // RFC 7366, section 2: it is empty. If it is not, going on without it would
+                    // be the weaker choice for a suite with CBC.
+                    ExtensionType::EncryptThenMac if cfg!(feature = "cbc") && !data.is_empty() => {
+                        return Err(Err::Failure(Error::new(data, ErrorKind::LengthValue)));
+                    }
                     _ => {}
                 }
                 extensions.try_push(extension).map_err(|_| {

@@ -313,28 +313,42 @@ impl Record {
             return Ok(None);
         }
 
-        // Get a reference to the buffer
-        let (aad, nonce) = decrypt.decryption_aad_and_nonce(dtls, buffer);
-
-        // Local shorthand for where the encrypted ciphertext starts
-        let ciph = DTLSRecord::HEADER_LEN + explicit_nonce_len;
-
-        // The encrypted part is after the DTLS header and optional explicit nonce.
         // The entire buffer is only the single record, since we chunk
         // records up in Records::parse()
-        let ciphertext = &mut buffer[ciph..];
+        let aead = |decrypt: &mut dyn RecordHandler, buffer: &mut Buf| {
+            // Get a reference to the buffer
+            let (aad, nonce) = decrypt.decryption_aad_and_nonce(dtls, buffer);
 
-        let new_len = {
-            let mut buffer = TmpBuf::new(ciphertext);
+            // Local shorthand for where the encrypted ciphertext starts
+            let ciph = DTLSRecord::HEADER_LEN + explicit_nonce_len;
+
+            // The encrypted part is after the DTLS header and optional explicit nonce.
+            let mut buffer = TmpBuf::new(&mut buffer[ciph..]);
 
             // This decrypts in place.
-            if let Err(e) = decrypt.decrypt_data(&mut buffer, aad, nonce) {
+            decrypt
+                .decrypt_data(&mut buffer, aad, nonce)
+                .map(|()| buffer.len())
+        };
+        // A suite with CBC decrypts all after the DTLS header, with its IV in front.
+        #[cfg(feature = "cbc")]
+        let decrypted = decrypt
+            .decrypt_cbc(
+                content_type,
+                sequence,
+                &mut buffer[DTLSRecord::HEADER_LEN..],
+            )
+            .unwrap_or_else(|| aead(decrypt, buffer));
+        #[cfg(not(feature = "cbc"))]
+        let decrypted = aead(decrypt, buffer);
+
+        let new_len = match decrypted {
+            Ok(new_len) => new_len,
+            Err(e) => {
                 trace!("Discarding record: decrypt failed: {}", e);
                 *decrypt_failures += 1;
                 return Ok(None);
             }
-
-            buffer.len()
         };
 
         // Decryption succeeded — now commit the replay window update.
@@ -455,6 +469,19 @@ pub trait RecordHandler {
         aad: Aad,
         nonce: Nonce,
     ) -> Result<(), Error>;
+
+    /// Decrypt a fragment, with its IV, if the suite is one with CBC. `None` if it is not.
+    ///
+    /// Gives the length of the content, which follows the IV.
+    #[cfg(feature = "cbc")]
+    fn decrypt_cbc(
+        &self,
+        _content_type: ContentType,
+        _sequence: Sequence,
+        _fragment: &mut [u8],
+    ) -> Option<Result<usize, Error>> {
+        None
+    }
 
     /// Called once a record has been successfully decrypted, i.e. authenticated.
     /// Lets the handler react to a confirmed-genuine record (e.g. note that the

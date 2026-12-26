@@ -447,9 +447,13 @@ impl State {
             .map(|auth| auth.choose_types(ch.certificate_types(), ask_client));
         let has_common_type = !matches!(certificate_types, Some(Err(_)));
 
-        // Client offered suites; we pick per client order intersecting allowed and server key compatibility
+        // Client offered suites; we pick per client order intersecting allowed and server key compatibility.
+        // One with CBC is only taken if there is no other, whatever the client prefers.
         let mut selected: Option<Dtls12CipherSuite> = None;
         for s in ch.cipher_suites.iter() {
+            if s.is_cbc() && selected.is_some() {
+                continue;
+            }
             let is_allowed = server.engine.is_cipher_suite_allowed(*s);
             let is_compatible = server
                 .engine
@@ -459,7 +463,9 @@ impl State {
             let has_usable_type = s.is_psk() || has_common_type;
             if is_allowed && is_compatible && has_usable_kx && has_usable_type {
                 selected = Some(*s);
-                break;
+                if !s.is_cbc() {
+                    break;
+                }
             }
         }
 
@@ -482,6 +488,18 @@ impl State {
 
         server.engine.set_cipher_suite(cs);
         server.client_random = Some(client_random);
+
+        #[cfg(feature = "cbc")]
+        {
+            // RFC 7366, section 3: only a suite with CBC has it.
+            let encrypt_then_mac = cs.is_cbc()
+                && ch
+                    .extensions
+                    .iter()
+                    .any(|ext| ext.extension_type == ExtensionType::EncryptThenMac);
+            let crypto_context = server.engine.crypto_context_mut();
+            crypto_context.set_encrypt_then_mac(encrypt_then_mac);
+        }
 
         debug!("Selected cipher suite: {:?}", cs);
 
@@ -1385,6 +1403,11 @@ fn handshake_create_server_hello(
         SrtpProfile::AES128_CM_SHA1_80 => SrtpProfileId::SRTP_AES128_CM_SHA1_80,
     });
 
+    #[cfg(feature = "cbc")]
+    let encrypt_then_mac = engine.crypto_context().encrypt_then_mac();
+    #[cfg(not(feature = "cbc"))]
+    let encrypt_then_mac = false;
+
     let sh = ServerHello::new(
         server_version,
         random,
@@ -1393,7 +1416,12 @@ fn handshake_create_server_hello(
         CompressionMethod::Null,
         None,
     )
-    .with_extensions(extension_data, srtp_pid, certificate_types);
+    .with_extensions(
+        extension_data,
+        srtp_pid,
+        certificate_types,
+        encrypt_then_mac,
+    );
 
     sh.serialize(extension_data, body);
     Ok(())

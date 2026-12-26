@@ -12,6 +12,11 @@ use crate::{ConfigError, Error, SecurityError, SrtpProfile};
 
 const MAX_TIMING_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 
+/// Room for a Finished in one record: the headers of the record (13) and of the message (12), its 12
+/// bytes, and the most that a suite with CBC adds.
+#[cfg(feature = "cbc")]
+const CBC_MIN_MTU: usize = 13 + 12 + 12 + crate::crypto::cbc::MIN_FRAGMENT_LEN;
+
 /// Callback for resolving PSK identities to shared secrets.
 ///
 /// Implement this trait and provide it via [`ConfigBuilder::with_psk_client`]
@@ -51,6 +56,24 @@ pub enum Psk {
         /// Resolver for looking up shared secrets.
         resolver: Arc<dyn PskResolver>,
     },
+}
+
+/// The suites with CBC that the list of the application names. A client never has any.
+#[cfg(feature = "cbc")]
+fn cbc_cipher_suites(
+    named: Option<&Vec<Dtls12CipherSuite>>,
+    psk: Option<&Psk>,
+) -> impl Iterator<Item = &'static dyn SupportedDtls12CipherSuite> + use<> {
+    let named = match psk {
+        Some(Psk::Client { .. }) => None,
+        _ => named.cloned(),
+    };
+    let suites = crate::crypto::cbc::CIPHER_SUITES.iter().copied();
+    suites.filter(move |cs| {
+        named
+            .as_ref()
+            .is_some_and(|list| list.contains(&cs.suite()))
+    })
 }
 
 #[cfg(all(test, feature = "aws-lc-rs"))]
@@ -254,18 +277,35 @@ impl Config {
     /// PSK cipher suites are excluded when no [`PskResolver`] is configured,
     /// preventing a certificate-mode endpoint from negotiating a PSK suite
     /// and inadvertently skipping certificate authentication.
+    ///
+    /// The suites with CBC of the `cbc` feature are only returned when the
+    /// filter names them, and come last. Only a server uses them.
     pub fn dtls12_cipher_suites(
         &self,
     ) -> impl Iterator<Item = &'static dyn SupportedDtls12CipherSuite> + '_ {
         let filter = self.dtls12_cipher_suites.as_ref();
         let has_psk = self.psk.is_some();
-        self.crypto_provider
-            .supported_cipher_suites()
-            .filter(move |cs| match filter {
-                Some(list) => list.contains(&cs.suite()),
-                None => true,
-            })
-            .filter(move |cs| has_psk || !cs.suite().is_psk())
+        let suites =
+            self.crypto_provider
+                .supported_cipher_suites()
+                .filter(move |cs| match filter {
+                    Some(list) => list.contains(&cs.suite()),
+                    None => true,
+                });
+        #[cfg(feature = "cbc")]
+        let suites = suites.chain(cbc_cipher_suites(filter, self.psk.as_ref()));
+        suites.filter(move |cs| has_psk || !cs.suite().is_psk())
+    }
+
+    /// The suite of the provider, or that with CBC, whether it is allowed or not.
+    pub(crate) fn find_dtls12_cipher_suite(
+        &self,
+        suite: Dtls12CipherSuite,
+    ) -> Option<&'static dyn SupportedDtls12CipherSuite> {
+        let suites = self.crypto_provider.cipher_suites.iter();
+        #[cfg(feature = "cbc")]
+        let suites = crate::crypto::cbc::CIPHER_SUITES.iter().chain(suites);
+        suites.copied().find(|cs| cs.suite() == suite)
     }
 
     /// Allowed DTLS 1.3 cipher suites, filtered by the config's allow-list.
@@ -533,6 +573,37 @@ impl ConfigBuilder {
     /// DTLS 1.3 suites remain).
     ///
     /// By default all provider-supported DTLS 1.2 cipher suites are used.
+    ///
+    /// # Suites with CBC
+    ///
+    /// The `cbc` feature adds `ECDHE_ECDSA_AES128_CBC_SHA256` and
+    /// `PSK_AES128_CBC_SHA256`, for a server that has to serve clients without
+    /// anything better, as an LwM2M server does. They are off unless this list
+    /// names them, because their design allows attacks that AEAD suites do not
+    /// have (RFC 7457, section 2.4):
+    ///
+    /// - A server only chooses one if it has no other suite in common with the
+    ///   client, wherever it is in this list.
+    /// - A client never offers one, and refuses a server that chooses one.
+    /// - If the client offers encrypt-then-MAC (RFC 7366) it is used. Then a
+    ///   forged record is refused before anything of it is decrypted.
+    /// - Otherwise the MAC does not cover the padding. A server that shows what
+    ///   is wrong with a forged record, if only by how long it takes, then
+    ///   gives away what is in other records. Here every wrong record is
+    ///   dropped in silence. The code that checks padding and MAC has no
+    ///   branch, index or number of hashed blocks that depends on them, only
+    ///   on the length of the record, which anyone sees.
+    ///
+    /// What that does not promise: Rust does not guarantee that a compiler
+    /// keeps such code free of branches. The `subtle` crate makes it unlikely,
+    /// no more. AES and SHA-256 are those of the RustCrypto crates `aes` and
+    /// `sha2`, whichever crypto provider there is. They are written without
+    /// tables or branches that depend on secrets, for processors on which
+    /// integer arithmetic takes the same time for all values. And once a
+    /// record is accepted, what the application does with it takes a time that
+    /// can depend on its content and length, as with every suite.
+    ///
+    /// These suites need an [`mtu`](Self::mtu) of at least 101.
     pub fn dtls12_cipher_suites(mut self, suites: &[Dtls12CipherSuite]) -> Self {
         self.dtls12_cipher_suites = Some(suites.to_vec());
         self
@@ -675,7 +746,8 @@ impl ConfigBuilder {
         // Mirror Config::dtls12_cipher_suites() by dropping PSK suites when no PSK
         // is configured, so a PSK-only filter without a PSK resolver fails fast.
         let has_psk = self.psk.is_some();
-        let dtls12_suites: Vec<_> = {
+        #[allow(unused_mut)]
+        let mut dtls12_suites: Vec<_> = {
             let all = crypto_provider.supported_cipher_suites();
             match &self.dtls12_cipher_suites {
                 Some(list) => all
@@ -685,6 +757,20 @@ impl ConfigBuilder {
                 None => all.filter(|cs| has_psk || !cs.suite().is_psk()).collect(),
             }
         };
+        #[cfg(feature = "cbc")]
+        {
+            let named = self.dtls12_cipher_suites.as_ref();
+            let cbc = cbc_cipher_suites(named, self.psk.as_ref())
+                .filter(|cs| has_psk || !cs.suite().is_psk());
+            let before = dtls12_suites.len();
+            dtls12_suites.extend(cbc);
+            if dtls12_suites.len() > before && self.mtu < CBC_MIN_MTU {
+                return Err(Error::ConfigError(ConfigError::MtuTooSmall {
+                    mtu: self.mtu as u16,
+                    minimum: CBC_MIN_MTU as u16,
+                }));
+            }
+        }
         let dtls12_count = dtls12_suites.len();
         let dtls13_count = {
             let all = crypto_provider.dtls13_cipher_suites.iter();

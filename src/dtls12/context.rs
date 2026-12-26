@@ -10,6 +10,8 @@ use crate::buffer::{Buf, TmpBuf, ToBuf};
 use crate::credentials::CertificateType;
 use crate::crypto;
 use crate::crypto::SrtpProfile;
+#[cfg(feature = "cbc")]
+use crate::crypto::cbc::CbcCipher;
 use crate::crypto::{Aad, Iv, Nonce};
 use crate::dtls12::auth::CertificateAuth;
 use crate::dtls12::message::DigitallySigned;
@@ -61,6 +63,14 @@ pub struct CryptoContext {
     /// Server cipher
     server_cipher: Option<Box<dyn crypto::Cipher>>,
 
+    /// The ciphers of the client and the server, for a suite with CBC.
+    #[cfg(feature = "cbc")]
+    cbc_ciphers: Option<Box<[CbcCipher; 2]>>,
+
+    /// Whether both sides want encrypt-then-MAC (RFC 7366) for a suite with CBC.
+    #[cfg(feature = "cbc")]
+    encrypt_then_mac: bool,
+
     /// Authentication mode: certificate or PSK.
     auth: AuthMode,
 
@@ -101,6 +111,10 @@ impl CryptoContext {
             pre_master_secret: None,
             client_cipher: None,
             server_cipher: None,
+            #[cfg(feature = "cbc")]
+            cbc_ciphers: None,
+            #[cfg(feature = "cbc")]
+            encrypt_then_mac: false,
             auth,
             psk: None,
             client_random: None,
@@ -299,10 +313,8 @@ impl CryptoContext {
 
         // Find the cipher suite from the provider
         let supported_cipher_suite = self
-            .provider()
-            .cipher_suites
-            .iter()
-            .find(|cs| cs.suite() == cipher_suite)
+            .config
+            .find_dtls12_cipher_suite(cipher_suite)
             .ok_or(CryptoError::UnsupportedCipherSuite(cipher_suite))?;
 
         // Get key sizes from the provider
@@ -350,6 +362,19 @@ impl CryptoContext {
         offset += fixed_iv_len;
         self.server_write_iv = Some(Iv::new(&key_block[offset..offset + fixed_iv_len]));
 
+        #[cfg(feature = "cbc")]
+        if cipher_suite.is_cbc() {
+            let new = |mac_key: &Option<Buf>, key: &Option<Buf>| {
+                // unwrap: both are set above, as key_lengths() of these suites is not 0
+                let (mac_key, key) = (mac_key.as_ref().unwrap(), key.as_ref().unwrap());
+                CbcCipher::new(mac_key, key, self.encrypt_then_mac)
+            };
+            let client = new(&self.client_mac_key, &self.client_write_key)?;
+            let server = new(&self.server_mac_key, &self.server_write_key)?;
+            self.cbc_ciphers = Some(Box::new([client, server]));
+            return Ok(());
+        }
+
         // Initialize ciphers using the provider
         self.client_cipher =
             Some(supported_cipher_suite.create_cipher(self.client_write_key.as_ref().unwrap())?);
@@ -358,6 +383,24 @@ impl CryptoContext {
             Some(supported_cipher_suite.create_cipher(self.server_write_key.as_ref().unwrap())?);
 
         Ok(())
+    }
+
+    /// Use encrypt-then-MAC (RFC 7366), if the suite is one with CBC. Before `derive_keys`.
+    #[cfg(feature = "cbc")]
+    pub fn set_encrypt_then_mac(&mut self, encrypt_then_mac: bool) {
+        self.encrypt_then_mac = encrypt_then_mac;
+    }
+
+    #[cfg(feature = "cbc")]
+    pub fn encrypt_then_mac(&self) -> bool {
+        self.encrypt_then_mac
+    }
+
+    /// What protects the records that the client, or the server, sends. `None` for an AEAD suite.
+    #[cfg(feature = "cbc")]
+    pub fn cbc_cipher(&self, of_client: bool) -> Option<&CbcCipher> {
+        let [client, server] = &**self.cbc_ciphers.as_ref()?;
+        Some(if of_client { client } else { server })
     }
 
     /// Encrypt data (client to server)

@@ -1394,14 +1394,20 @@ fn handshake_create_client_hello(
 ) -> Result<(), Error> {
     let client_version = ProtocolVersion::DTLS1_2;
 
-    // Get cipher suites from config that are compatible with our key
+    // Get cipher suites from config that are compatible with our key, but none with CBC
     let cipher_suites: CipherSuiteVec = engine
         .config()
         .dtls12_cipher_suites()
         .map(|cs| cs.suite())
         .filter(|suite| engine.crypto_context().is_cipher_suite_compatible(*suite))
+        .filter(|suite| !suite.is_cbc())
         .take(Dtls12CipherSuite::supported().len())
         .collect();
+
+    #[cfg(feature = "cbc")]
+    if cipher_suites.is_empty() {
+        return Err(crate::ConfigError::NoCipherSuitesAfterFiltering.into());
+    }
 
     debug!(
         "Sending ClientHello: DTLS version={:?}, cookie_len={}, offering {} cipher suites",

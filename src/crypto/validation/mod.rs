@@ -23,13 +23,15 @@ impl CryptoProvider {
     /// - `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`
     /// - `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`
     /// - `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256`
+    ///
+    /// The suites with CBC are never among them, as they do not come from the provider.
     pub fn supported_cipher_suites(
         &self,
     ) -> impl Iterator<Item = &'static dyn SupportedDtls12CipherSuite> {
         self.cipher_suites
             .iter()
             .copied()
-            .filter(|cs| cs.suite().is_supported())
+            .filter(|cs| cs.suite().is_supported() && !cs.suite().is_cbc())
     }
 
     /// Returns an iterator over validated key exchange groups supported by dimpl.

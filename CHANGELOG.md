@@ -1,5 +1,7 @@
 # Unreleased
 
+  * New `cbc` feature: `ECDHE_ECDSA_AES128_CBC_SHA256` and `PSK_AES128_CBC_SHA256` for DTLS 1.2 servers whose config
+    names them, with encrypt-then-MAC (RFC 7366) if the client offers it
   * DTLS 1.2: a wrong signature in the handshake is answered with an alert (decrypt_error) and closes the session
   * `Credentials`: a raw public key that is not one or not that of the private key is refused, and private keys are
     wiped on drop; new provided `SigningKey::public_key`

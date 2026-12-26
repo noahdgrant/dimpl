@@ -14,7 +14,20 @@ libfuzzer-sys = "0.4"
 [dependencies.dimpl]
 path = ".."
 # Need rcgen to generate certificates for the Dtls instance
-features = ["rcgen"]
+features = ["rcgen", "cbc"]
+
+# The client of fuzz_cbc
+[dependencies.aes]
+version = "0.9"
+default-features = false
+
+[dependencies.hmac]
+version = "0.13"
+default-features = false
+
+[dependencies.sha2]
+version = "0.11"
+default-features = false
 
 [[bin]]
 name = "fuzz_dtls_packet"
@@ -54,6 +67,13 @@ bench = false
 [[bin]]
 name = "fuzz_credentials"
 path = "fuzz_targets/fuzz_credentials.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cbc"
+path = "fuzz_targets/fuzz_cbc.rs"
 test = false
 doc = false
 bench = false

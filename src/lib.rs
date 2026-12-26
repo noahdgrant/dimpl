@@ -40,11 +40,14 @@
 //! - **PSK cipher suites (TLS 1.2 over DTLS)**
 //!   - `PSK_AES128_CCM_8`
 //!   - `ECDHE_PSK_CHACHA20_POLY1305_SHA256`
+//! - **CBC cipher suites (TLS 1.2 over DTLS)**: with the `cbc` feature, off by default, and only for servers
+//!   - `ECDHE_ECDSA_AES128_CBC_SHA256`
+//!   - `PSK_AES128_CBC_SHA256`
 //! - **Cipher suites (TLS 1.3 over DTLS)**
 //!   - `TLS_AES_128_GCM_SHA256`
 //!   - `TLS_AES_256_GCM_SHA384`
 //!   - `TLS_CHACHA20_POLY1305_SHA256`
-//! - **AEAD**: AES‑GCM 128/256, ChaCha20‑Poly1305, AES‑128‑CCM‑8 (no CBC/EtM modes).
+//! - **AEAD**: AES‑GCM 128/256, ChaCha20‑Poly1305, AES‑128‑CCM‑8.
 //! - **Key exchange**: ECDHE (P‑256/P‑384), X25519
 //! - **Post-quantum key exchange**: Both built-in providers support X25519MLKEM768 for DTLS 1.3.
 //!   Explicit DTLS 1.3 clients send their preferred share immediately, fragmenting the ClientHello as needed.
@@ -75,6 +78,15 @@
 //!
 //! A certificate can come with those that lead to an authority: `Credentials::with_certificate_chain`.
 //! The `PeerVerifier` gets the whole chain of the peer. dimpl does not check that it leads anywhere.
+//!
+//! ## CBC cipher suites
+//! Some servers must have a suite with CBC for old clients, as those of LwM2M do. The `cbc` feature adds
+//! two, with AES-128 and HMAC-SHA256. They stay off until `ConfigBuilder::dtls12_cipher_suites` names them.
+//! A server takes any other suite that it has in common with the client first. A client never offers them.
+//!
+//! Encrypt-then-MAC ([RFC 7366]) is used if the client offers it. Without it, padding and MAC are checked
+//! by code with no branch and no memory access that depends on them, against attacks such as Lucky Thirteen
+//! ([RFC 7457], section 2.4). The documentation of `dtls12_cipher_suites` says what that does not promise.
 //!
 //! ## Sans‑IO integration model
 //! Drive the engine with three calls:
@@ -264,6 +276,8 @@
 //! [RFC 6066]: https://www.rfc-editor.org/rfc/rfc6066
 //! [RFC 7250]: https://www.rfc-editor.org/rfc/rfc7250
 //! [RFC 7627]: https://www.rfc-editor.org/rfc/rfc7627
+//! [RFC 7366]: https://www.rfc-editor.org/rfc/rfc7366
+//! [RFC 7457]: https://www.rfc-editor.org/rfc/rfc7457
 //!
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -472,7 +486,8 @@ fn looks_like_client_hello(packet: &[u8]) -> bool {
 /// server fallback should construct a PSK-mode Server12.
 ///
 /// Walks the client's offered cipher suites in order and returns `true` iff
-/// the first one allowed by `config` is a PSK suite. This mirrors the suite
+/// the first one allowed by `config` is a PSK suite. One with CBC only counts
+/// if there is no other. This mirrors the suite
 /// selection inside `Server12` itself, so the chosen auth mode matches the
 /// suite that `Server12` will pick once it reprocesses the ClientHello.
 ///
@@ -520,13 +535,22 @@ fn client_hello_wants_psk(packet: &[u8], config: &Config) -> bool {
     }
 
     let allowed: Vec<_> = config.dtls12_cipher_suites().map(|cs| cs.suite()).collect();
+    let mut cbc_is_psk = false;
+    let mut has_cbc = false;
     for chunk in body[pos..pos + suites_len].as_chunks::<2>().0 {
         let suite = Dtls12CipherSuite::from_u16(u16::from_be_bytes([chunk[0], chunk[1]]));
-        if allowed.contains(&suite) {
+        if !allowed.contains(&suite) {
+            continue;
+        }
+        if !suite.is_cbc() {
             return suite.is_psk();
         }
+        if !has_cbc {
+            has_cbc = true;
+            cbc_is_psk = suite.is_psk();
+        }
     }
-    false
+    cbc_is_psk
 }
 
 impl Dtls {

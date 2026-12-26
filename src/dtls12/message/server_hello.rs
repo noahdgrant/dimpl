@@ -50,11 +50,13 @@ impl ServerHello {
     /// - Includes UseSRTP if a profile is provided
     /// - Includes Extended Master Secret if the flag is set
     /// - Includes the certificate types that are to be told to the client
+    /// - Includes Encrypt-then-MAC (RFC 7366) if the flag is set
     pub fn with_extensions(
         mut self,
         buf: &mut Buf,
         srtp_profile: Option<SrtpProfileId>,
         certificate_types: SelectedTypes,
+        encrypt_then_mac: bool,
     ) -> Self {
         // Clear the buffer and collect extension byte ranges
         buf.clear();
@@ -75,6 +77,12 @@ impl ServerHello {
         // Extended Master Secret (mandatory)
         let start = buf.len();
         ranges.push((ExtensionType::ExtendedMasterSecret, start, start));
+
+        // Only if the client offers it, for a suite with CBC
+        if encrypt_then_mac {
+            let start = buf.len();
+            ranges.push((ExtensionType::EncryptThenMac, start, start));
+        }
 
         // Renegotiation Info (RFC 5746) - empty for initial handshake
         let start = buf.len();

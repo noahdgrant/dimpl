@@ -20,6 +20,9 @@ use super::{CryptoError, DATAGRAM_MTU, DATAGRAM_MTU_WARN, DtlsEvent};
 const DTLS_CIPHERS: &str = "ECDHE+CHACHA20:DHE+CHACHA20:ECDHE+AESGCM:DHE+AESGCM:\
      ECDHE+AES256:DHE+AES256:ECDHE-ECDSA-AES128-CCM8:@SECLEVEL=0";
 
+/// SSL_OP_NO_ENCRYPT_THEN_MAC, which the openssl crate has no name for.
+pub const NO_ENCRYPT_THEN_MAC: SslOptions = SslOptions::from_bits_retain(1 << 19);
+
 pub struct OsslDtlsImpl {
     /// Certificate for the DTLS session; `None` for PSK sessions.
     _cert: Option<OsslDtlsCert>,
@@ -84,8 +87,18 @@ impl OsslDtlsImpl {
     /// An endpoint that authenticates with `identity` and `key` only: no certificate and no
     /// SRTP. It can act as either client or server.
     pub fn new_psk(cipher_list: &str, identity: &[u8], key: &[u8]) -> Result<Self, CryptoError> {
+        Self::new_psk_with_options(cipher_list, identity, key, SslOptions::empty())
+    }
+
+    pub fn new_psk_with_options(
+        cipher_list: &str,
+        identity: &[u8],
+        key: &[u8],
+        options: SslOptions,
+    ) -> Result<Self, CryptoError> {
         let psk_hint = Arc::default();
-        let context = dtls_create_psk_ctx(cipher_list, identity, key, Arc::clone(&psk_hint))?;
+        let hint = Arc::clone(&psk_hint);
+        let context = dtls_create_psk_ctx(cipher_list, identity, key, hint, options)?;
         let ssl = dtls_ssl_create(&context)?;
         Ok(OsslDtlsImpl {
             _cert: None,
@@ -254,10 +267,11 @@ pub fn dtls_create_psk_ctx(
     identity: &[u8],
     key: &[u8],
     psk_hint: Arc<Mutex<Option<Vec<u8>>>>,
+    options: SslOptions,
 ) -> Result<SslContext, CryptoError> {
     let mut ctx = SslContextBuilder::new(SslMethod::dtls())?;
     ctx.set_cipher_list(cipher_list)?;
-    ctx.set_options(SslOptions::NO_DTLSV1);
+    ctx.set_options(SslOptions::NO_DTLSV1 | options);
 
     let (client_identity, client_key) = (identity.to_vec(), key.to_vec());
     ctx.set_psk_client_callback(move |_ssl, hint, identity_out, psk_out| {

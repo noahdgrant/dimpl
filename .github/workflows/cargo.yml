@@ -5,7 +5,7 @@ permissions:
 on:
   push:
     # The branches of this fork, where nobody opens a pull request.
-    branches: ["main", "lwm2m", "psk-client", "keys-and-certificates"]
+    branches: ["main", "lwm2m", "psk-client", "keys-and-certificates", "cbc-suites"]
   pull_request:
 
 concurrency:
@@ -27,6 +27,16 @@ jobs:
           - os: ubuntu-latest
             rust: stable
             feature: ""
+          # The suites with CBC, which are off by default, with each provider.
+          - os: ubuntu-latest
+            rust: stable
+            feature: "aws-lc-rs,rcgen,cbc"
+          - os: ubuntu-latest
+            rust: stable
+            feature: "rust-crypto,rcgen,cbc"
+          - os: ubuntu-latest
+            rust: 1.89.0
+            feature: "std,rust-crypto,cbc"
           # rcgen can also be used with a caller-provided crypto backend.
           - os: ubuntu-latest
             rust: stable
@@ -68,7 +78,7 @@ jobs:
         # thumbv7em has atomic compare-and-swap, riscv32imc (ESP32-C3) has not.
         target: [thumbv7em-none-eabi, riscv32imc-unknown-none-elf]
         # critical-section adds CryptoProvider::install_default; "" is no crypto provider.
-        feature: ["rust-crypto", "rust-crypto,critical-section", ""]
+        feature: ["rust-crypto", "rust-crypto,critical-section", "rust-crypto,cbc", ""]
 
     runs-on: ubuntu-latest
     env:
@@ -118,12 +128,14 @@ jobs:
         run: cargo +${{steps.toolchain.outputs.name}} fmt --all -- --check
       - name: clippy
         run: cargo +${{steps.toolchain.outputs.name}} clippy --all-targets -- -D warnings
+      - name: clippy with cbc
+        run: cargo +${{steps.toolchain.outputs.name}} clippy --all-targets --features cbc -- -D warnings
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
           components: clippy
       - name: doc
-        run: cargo doc --no-deps
+        run: cargo doc --no-deps --features cbc
         env:
           RUSTDOCFLAGS: -Dwarnings
 
