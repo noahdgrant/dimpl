@@ -14,11 +14,13 @@ use crate::dtls12::client::{CertificateStates, certificate_states};
 use crate::dtls12::message::{Dtls12CipherSuite, ExtensionType, OfferedTypes, SelectedTypes};
 use crate::dtls12::message::{is_host_name, serialize_host_name};
 use crate::sync::Arc;
-use crate::{CertificateError, Config, ConfigError, DtlsCertificate, Error};
+use crate::{CertificateError, Config, ConfigError, CryptoError, DtlsCertificate, Error};
 
 /// Alerts of RFC 5246, section 7.2.
+const BAD_CERTIFICATE: u8 = 42;
 const UNSUPPORTED_CERTIFICATE: u8 = 43;
 const ILLEGAL_PARAMETER: u8 = 47;
+const DECRYPT_ERROR: u8 = 51;
 const UNSUPPORTED_EXTENSION: u8 = 110;
 
 /// An extension that a client adds to its hello.
@@ -53,6 +55,29 @@ struct LoadedIdentity {
 pub struct Refusal {
     pub alert: u8,
     pub error: CertificateError,
+}
+
+/// The alert for a peer whose proof of its private key is not one.
+pub fn proof_alert(error: &CryptoError) -> u8 {
+    match error {
+        // The certificate or public key of the peer is damaged.
+        CryptoError::CertificateParseFailed
+        | CryptoError::InvalidSubjectPublicKey
+        | CryptoError::MissingEcCurveParameter
+        | CryptoError::InvalidEcCurveParameter
+        | CryptoError::InvalidPublicKey(_) => BAD_CERTIFICATE,
+        CryptoError::UnsupportedPublicKeyAlgorithm | CryptoError::UnsupportedEcCurve => {
+            UNSUPPORTED_CERTIFICATE
+        }
+        // The peer signed in a way that we did not offer.
+        CryptoError::SignatureAlgorithmNotOfferedByClient
+        | CryptoError::SignatureAlgorithmMismatch { .. }
+        | CryptoError::UnsupportedSignatureAlgorithm(_)
+        | CryptoError::UnsupportedSignaturePair { .. }
+        | CryptoError::UnsupportedSignatureVerification { .. } => ILLEGAL_PARAMETER,
+        // RFC 5246, section 7.2.2: it was not possible to verify a signature.
+        _ => DECRYPT_ERROR,
+    }
 }
 
 impl CertificateAuth {
@@ -93,14 +118,18 @@ impl CertificateAuth {
             if identity.chain.is_empty() || identity.chain.iter().any(Vec::is_empty) {
                 return Err(Error::CertificateError(CertificateError::NoCredentials));
             }
+            let mut private_key = config
+                .crypto_provider()
+                .key_provider
+                .load_private_key(&identity.private_key)
+                .map_err(Error::CryptoError)?;
+            if identity.certificate_type == CertificateType::RawPublicKey {
+                check_key_pair(&identity.chain[0], &mut *private_key, config)?;
+            }
             identities.push(LoadedIdentity {
                 certificate_type: identity.certificate_type,
                 chain: identity.chain,
-                private_key: config
-                    .crypto_provider()
-                    .key_provider
-                    .load_private_key(&identity.private_key)
-                    .map_err(Error::CryptoError)?,
+                private_key,
             });
         }
         if identities.is_empty() || accepted.is_empty() {
@@ -253,6 +282,42 @@ impl CertificateAuth {
             .iter()
             .position(|own| own.certificate_type == certificate_type)
     }
+}
+
+/// Whether a raw public key is one, and that of the private key.
+fn check_key_pair(
+    public_key: &[u8],
+    private_key: &mut dyn SigningKey,
+    config: &Config,
+) -> Result<(), Error> {
+    const DATA: &[u8] = b"dimpl raw public key";
+
+    if private_key.public_key().as_deref() == Some(public_key) {
+        return Ok(());
+    }
+    // There can be another form of the same key, or a backend that does not say. So do what the
+    // peer will do.
+    let hash = private_key.hash_algorithm();
+    let mut signature = Buf::new();
+    private_key
+        .sign(DATA, hash, &mut signature)
+        .map_err(Error::CryptoError)?;
+    let verified = config
+        .crypto_provider()
+        .signature_verification
+        .verify_signature_with_public_key(
+            public_key,
+            DATA,
+            &signature,
+            hash,
+            private_key.algorithm(),
+        );
+    verified.map_err(|error| match error {
+        CryptoError::SignatureVerificationFailed { .. } | CryptoError::InvalidSignatureFormat => {
+            Error::CertificateError(CertificateError::PrivateKeyMismatch)
+        }
+        error => Error::CryptoError(error),
+    })
 }
 
 fn own_types(identities: &[LoadedIdentity]) -> CertificateTypes {

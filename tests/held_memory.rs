@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use dimpl::certificate::generate_self_signed_certificate;
 use dimpl::crypto::Dtls12CipherSuite;
-use dimpl::{Config, ConfigBuilder, Credentials, Dtls, Output};
+use dimpl::{Config, ConfigBuilder, Credentials, Dtls, Error, Output};
 use dimpl::{PeerRejected, PeerVerifier, PskResolver};
 
 /// Counts what the current thread holds, as each test runs on its own.
@@ -123,9 +123,14 @@ fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
         }
         Endpoint::CertificateClient12 => Dtls::new_12(config, certificate, now),
         Endpoint::CredentialsClient12 | Endpoint::CredentialsServer12WithoutCookie => {
-            // What the key says of itself does not matter here.
+            let keys = config.crypto_provider().key_provider;
+            let private_key = keys.load_private_key(&certificate.private_key);
+            let public_key = private_key.expect("private key").public_key();
             let credentials = Credentials::new(Arc::new(TrustAll))
-                .with_raw_public_key(vec![0x30], certificate.private_key.clone())
+                .with_raw_public_key(
+                    public_key.expect("public key"),
+                    certificate.private_key.clone(),
+                )
                 .with_certificate(certificate);
             Dtls::new_12_with_credentials(config, credentials, now).expect("credentials")
         }
@@ -280,19 +285,29 @@ impl Held {
 }
 
 fn most_held(dtls: &mut Dtls, datagrams: impl Iterator<Item = Vec<u8>>) -> Held {
+    most_held_and_error(dtls, datagrams).0
+}
+
+/// Also the first error of the endpoint, if there was one.
+fn most_held_and_error(
+    dtls: &mut Dtls,
+    datagrams: impl Iterator<Item = Vec<u8>>,
+) -> (Held, Option<Error>) {
     let first = HELD.get();
+    let mut error = None;
     let mut most = Held { kept: 0, peak: 0 };
     for datagram in datagrams {
         let size = datagram.capacity() as isize;
         PEAK.set(HELD.get());
         // The endpoint may give up at some time.
-        let _ = dtls.handle_packet(&datagram);
+        let result = dtls.handle_packet(&datagram);
+        error = error.or(result.err());
         drain(dtls);
         most.peak = most.peak.max((PEAK.get() - first - size).max(0) as usize);
         drop(datagram);
         most.kept = most.kept.max((HELD.get() - first).max(0) as usize);
     }
-    most
+    (most, error)
 }
 
 /// The queue has the limit, and so have the buffers that wait to be used
@@ -514,13 +529,16 @@ fn forged_flight(endpoint: Endpoint, shown: Shown, limit: usize) -> Held {
     let config = Config::builder().max_queue_rx_bytes(limit);
     let mut dtls = waiting(endpoint, config);
     // Copies, so that what the endpoint holds is all that changes.
-    let most = most_held(&mut dtls, datagrams.iter().cloned());
-    let state = match endpoint {
-        Endpoint::CertificateClient12 | Endpoint::CredentialsClient12 => "AwaitServerKeyExchange",
-        Endpoint::CredentialsServer12WithoutCookie => "AwaitCertificateVerify",
-        _ => "AwaitChangeCipherSpec",
+    let (most, error) = most_held_and_error(&mut dtls, datagrams.iter().cloned());
+    let (state, has_wrong_proof) = match endpoint {
+        Endpoint::PskClient12 | Endpoint::PskServer12WithoutCookie => {
+            ("AwaitChangeCipherSpec", false)
+        }
+        _ => ("Closed", true),
     };
     assert!(format!("{dtls:?}").contains(state), "{dtls:?}");
+    let is_wrong_proof = matches!(error, Some(Error::CryptoError(_)));
+    assert_eq!(is_wrong_proof, has_wrong_proof, "{error:?}");
     most
 }
 

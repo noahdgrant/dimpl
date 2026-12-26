@@ -25,7 +25,7 @@ use crate::Instant;
 use crate::buffer::{Buf, ToBuf};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Client;
-use crate::dtls12::auth::{CertificateAuth, Refusal};
+use crate::dtls12::auth::{CertificateAuth, Refusal, proof_alert};
 use crate::dtls12::client::LocalEvent;
 use crate::dtls12::context::AuthMode;
 use crate::dtls12::engine::Engine;
@@ -465,7 +465,7 @@ impl State {
 
         let Some(cs) = selected else {
             if let Some(Err(refusal)) = certificate_types {
-                return refuse(server, refusal);
+                return refuse(server, refusal.alert, refusal.error);
             }
             return Err((Error::SecurityError(
                 crate::SecurityError::NoMutuallyAcceptableCipherSuite,
@@ -517,15 +517,18 @@ impl State {
         }
 
         // RFC 6066, section 3: we do not answer, as the name has no part in what we do. Only the
-        // application gets to know it. So a name that is malformed does not end the handshake.
+        // application gets to know it.
         let server_name = ch
             .extensions
             .iter()
             .find(|ext| ext.extension_type == ExtensionType::ServerName)
             .map(|ext| parse_host_name(ext.extension_data(&server.defragment_buffer)));
         server.server_name = match server_name {
-            Some(Ok((_, Some(name)))) => Some(String::from(name)),
-            _ => None,
+            Some(Ok(name)) => name.map(String::from),
+            Some(Err(alert)) => {
+                return refuse(server, alert, crate::SecurityError::MalformedServerName);
+            }
+            None => None,
         };
 
         // Store client's offers for later selection
@@ -794,7 +797,7 @@ impl State {
                 alert: 40, // handshake_failure
                 error: crate::CertificateError::NoClientCertificateReceived,
             };
-            return refuse(server, refusal);
+            return refuse(server, refusal.alert, refusal.error);
         } else {
             // Store and verify via callback
             debug!(
@@ -819,7 +822,7 @@ impl State {
             ))?;
             let has_verifier = auth.has_verifier();
             if let Err(refusal) = auth.verify_peer(&server.client_certificates) {
-                return refuse(server, refusal);
+                return refuse(server, refusal.alert, refusal.error);
             }
 
             // Without a verifier, the application gets the certificate at once.
@@ -1028,16 +1031,15 @@ impl State {
             signature_range: 0..signature_bytes.len(),
         };
 
-        server
-            .engine
-            .crypto_context()
-            .verify_signature(
-                &server.engine.transcript()[..signed_len],
-                &temp_signed,
-                signature_bytes,
-                &server.client_certificates[0],
-            )
-            .map_err(Error::CryptoError)?;
+        let verified = server.engine.crypto_context().verify_signature(
+            &server.engine.transcript()[..signed_len],
+            &temp_signed,
+            signature_bytes,
+            &server.client_certificates[0],
+        );
+        if let Err(error) = verified {
+            return refuse(server, proof_alert(&error), error);
+        }
 
         debug!("Client CertificateVerify verified successfully");
 
@@ -1268,10 +1270,10 @@ impl State {
 }
 
 /// End the handshake, and tell the client why.
-fn refuse<T>(server: &mut Server, refusal: Refusal) -> Result<T, InternalError> {
+fn refuse<T>(server: &mut Server, alert: u8, error: impl Into<Error>) -> Result<T, InternalError> {
     server.state = State::Closed;
-    server.engine.abort_with_alert(refusal.alert)?;
-    Err(Error::CertificateError(refusal.error).into())
+    server.engine.abort_with_alert(alert)?;
+    Err(error.into().into())
 }
 
 /// The server's cookie secret: drawn from the random source the first time, then kept.

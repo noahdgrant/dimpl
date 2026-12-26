@@ -422,6 +422,8 @@ pub enum CertificateError {
     InvalidSubjectPublicKey,
     /// The [`Credentials`](crate::Credentials) have no key and no certificate.
     NoCredentials,
+    /// The raw public key in the [`Credentials`](crate::Credentials) is not that of the private key.
+    PrivateKeyMismatch,
     /// The two ends support no type of certificate or key in common (RFC 7250).
     NoCommonCertificateType,
     /// The server selected a type of certificate or key that the client did not offer.
@@ -458,6 +460,8 @@ pub enum SecurityError {
     ServerSelectedDisallowedSrtpProfile(SrtpProfile),
     /// The server sent an unsolicited `use_srtp` extension.
     UnexpectedUseSrtpExtension,
+    /// A client asked for a server name that is malformed (RFC 6066, section 3).
+    MalformedServerName,
     /// DTLS 1.2 extended master secret was required but not negotiated.
     ExtendedMasterSecretNotNegotiated,
     /// No mutually acceptable cipher suite was found.
@@ -1121,6 +1125,9 @@ impl fmt::Display for CertificateError {
                 write!(f, "invalid EC subject_public_key bitstring")
             }
             Self::NoCredentials => write!(f, "credentials without a key or certificate"),
+            Self::PrivateKeyMismatch => {
+                write!(f, "raw public key does not belong to the private key")
+            }
             Self::NoCommonCertificateType => write!(f, "no common certificate type"),
             Self::CertificateTypeNotOffered => {
                 write!(f, "server selected a certificate type that was not offered")
@@ -1175,6 +1182,7 @@ impl fmt::Display for SecurityError {
             Self::UnexpectedUseSrtpExtension => {
                 write!(f, "server sent unsolicited use_srtp extension")
             }
+            Self::MalformedServerName => write!(f, "malformed server name in ClientHello"),
             Self::ExtendedMasterSecretNotNegotiated => {
                 write!(f, "extended master secret not negotiated")
             }

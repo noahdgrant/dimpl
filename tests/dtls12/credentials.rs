@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use dimpl::SecurityError;
 use dimpl::certificate::generate_self_signed_certificate;
+use dimpl::crypto::{CryptoProvider, HashAlgorithm, SignatureAlgorithm, SignatureVerifier};
 use dimpl::{CertificateError, CertificateType, Config, ConfigBuilder, ConfigError, Credentials};
 use dimpl::{CryptoError, Dtls, DtlsCertificate, Error, PeerRejected, PeerVerifier, PskResolver};
 
@@ -100,6 +101,45 @@ fn config(builder: ConfigBuilder) -> Arc<Config> {
 
 fn endpoint(credentials: Credentials, active: bool) -> Dtls {
     endpoint_with(Config::builder(), credentials, active)
+}
+
+/// Says that every signature is right.
+#[derive(Debug)]
+struct Gullible;
+
+impl SignatureVerifier for Gullible {
+    fn verify_signature(
+        &self,
+        _cert_der: &[u8],
+        _data: &[u8],
+        _signature: &[u8],
+        _hash_alg: HashAlgorithm,
+        _sig_alg: SignatureAlgorithm,
+    ) -> Result<(), CryptoError> {
+        Ok(())
+    }
+
+    fn verify_signature_with_public_key(
+        &self,
+        _public_key: &[u8],
+        _data: &[u8],
+        _signature: &[u8],
+        _hash_alg: HashAlgorithm,
+        _sig_alg: SignatureAlgorithm,
+    ) -> Result<(), CryptoError> {
+        Ok(())
+    }
+}
+
+/// An endpoint that shows a public key that is not its own. Without its own check of the
+/// signature, dimpl does not notice.
+fn impostor(credentials: Credentials, active: bool) -> Dtls {
+    let provider = CryptoProvider {
+        signature_verification: &Gullible,
+        ..Config::default().crypto_provider().clone()
+    };
+    let builder = Config::builder().with_crypto_provider(provider);
+    endpoint_with(builder, credentials, active)
 }
 
 fn endpoint_with(builder: ConfigBuilder, credentials: Credentials, active: bool) -> Dtls {
@@ -203,14 +243,14 @@ fn extension(hello: &mut [u8], skip: usize, wanted: u16) -> Option<&mut [u8]> {
     None
 }
 
-fn client_hello_extension(packet: &mut [u8], wanted: u16) -> Option<Vec<u8>> {
+fn client_hello_extension(packet: &mut [u8], wanted: u16) -> Option<&mut [u8]> {
     let hello = handshake_body_mut(packet, CLIENT_HELLO)?;
     let mut at = 34;
     at += 1 + usize::from(hello[at]);
     at += 1 + usize::from(hello[at]);
     at += 2 + usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
     at += 1 + usize::from(hello[at]);
-    extension(hello, at, wanted).map(|data| data.to_vec())
+    extension(hello, at, wanted)
 }
 
 fn server_hello_extension(packet: &mut [u8], wanted: u16) -> Option<&mut [u8]> {
@@ -317,7 +357,7 @@ fn a_verifier_that_says_nothing_trusts_nobody() {
 fn a_trusted_key_is_not_enough_without_its_private_key() {
     let (client, server) = (Identity::new(), Identity::new());
     // Shows what another has, with a private key of its own
-    let impostor = |of: &Identity| Identity {
+    let thief = |of: &Identity| Identity {
         public_key: of.public_key.clone(),
         private_key: raw_key_pair().1,
         certificate: DtlsCertificate {
@@ -334,18 +374,22 @@ fn a_trusted_key_is_not_enough_without_its_private_key() {
     };
     for types in [[RawPublicKey], [X509]] {
         let mut client_end = endpoint(client.credentials(&types, &server).0, true);
-        let credentials = impostor(&server).credentials(&types, &client).0;
-        let mut server_end = endpoint(credentials, false);
+        let credentials = thief(&server).credentials(&types, &client).0;
+        let mut server_end = impostor(credentials, false);
         let outcome = handshake(&mut client_end, &mut server_end);
         assert!(outcome.nobody_connected(), "{outcome:?}");
         assert!(is_wrong_signature(&outcome.client_error), "{outcome:?}");
+        assert_eq!(outcome.server_error, alert(51));
+        assert!(client_end.is_closed());
 
-        let credentials = impostor(&client).credentials(&types, &server).0;
-        let mut client_end = endpoint(credentials, true);
+        let credentials = thief(&client).credentials(&types, &server).0;
+        let mut client_end = impostor(credentials, true);
         let mut server_end = endpoint(server.credentials(&types, &client).0, false);
         let outcome = handshake(&mut client_end, &mut server_end);
         assert!(outcome.nobody_connected(), "{outcome:?}");
         assert!(is_wrong_signature(&outcome.server_error), "{outcome:?}");
+        assert_eq!(outcome.client_error, alert(51));
+        assert!(server_end.is_closed());
         // The server does not name a client that has proved nothing
         assert_eq!(outcome.server.peer_raw_public_key, None);
         assert_eq!(outcome.server.peer_cert, None);
@@ -374,11 +418,46 @@ fn damaged_proofs_are_refused() {
             });
             assert!(damaged);
             assert!(outcome.nobody_connected(), "{outcome:?}");
-            let error = match from_server {
-                true => outcome.client_error,
-                false => outcome.server_error,
+            let (error, told, end) = match from_server {
+                true => (outcome.client_error, outcome.server_error, client_end),
+                false => (outcome.server_error, outcome.client_error, server_end),
             };
             assert!(matches!(error, Some(Error::CryptoError(_))), "{error:?}");
+            assert_eq!(told, alert(51));
+            assert!(end.is_closed());
+        }
+    }
+}
+
+#[test]
+fn a_proof_with_an_algorithm_that_was_not_offered_is_refused() {
+    // SHA-1 and ECDSA, and SHA-256 and RSA
+    for algorithm in [[2, 3], [4, 1]] {
+        for from_server in [true, false] {
+            let (client, server) = (Identity::new(), Identity::new());
+            let mut client_end = endpoint(client.credentials(&[X509], &server).0, true);
+            let mut server_end = endpoint(server.credentials(&[X509], &client).0, false);
+            let outcome = tampered_handshake(&mut client_end, &mut server_end, |server, packet| {
+                let algorithm_at = match from_server {
+                    // After the type and the number of the curve, and the public key
+                    true => server_key_exchange_body_mut(packet)
+                        .map(|body| body.split_at_mut(4 + usize::from(body[3])).1),
+                    false => handshake_body_mut(packet, CERTIFICATE_VERIFY),
+                };
+                if server == from_server
+                    && let Some(at) = algorithm_at
+                {
+                    at[..2].copy_from_slice(&algorithm);
+                }
+            });
+            assert!(outcome.nobody_connected(), "{outcome:?}");
+            let (error, told, end) = match from_server {
+                true => (outcome.client_error, outcome.server_error, client_end),
+                false => (outcome.server_error, outcome.client_error, server_end),
+            };
+            assert!(matches!(error, Some(Error::CryptoError(_))), "{error:?}");
+            assert_eq!(told, alert(47));
+            assert!(end.is_closed());
         }
     }
 }
@@ -495,7 +574,8 @@ fn a_client_that_only_does_certificates_sends_no_types() {
         client_end.handle_timeout(Instant::now()).expect("start");
         let packet = &mut drain_outputs(&mut client_end).packets[0];
         for kind in kinds {
-            assert_eq!(client_hello_extension(packet, kind), data, "{types:?}");
+            let found = client_hello_extension(packet, kind).map(|data| data.to_vec());
+            assert_eq!(found, data, "{types:?}");
         }
     }
 
@@ -504,7 +584,7 @@ fn a_client_that_only_does_certificates_sends_no_types() {
     let mut client_end = endpoint(credentials.accept(&[RawPublicKey]), true);
     client_end.handle_timeout(Instant::now()).expect("start");
     let packet = &mut drain_outputs(&mut client_end).packets[0];
-    let found = kinds.map(|kind| client_hello_extension(packet, kind));
+    let found = kinds.map(|kind| client_hello_extension(packet, kind).map(|data| data.to_vec()));
     assert_eq!(found, [None, Some(vec![1, 2])]);
 }
 
@@ -649,12 +729,13 @@ fn a_public_key_that_is_not_one_is_refused() {
     for public_key in [trailing, certificate, vec![0x30], vec![0; 91]] {
         let credentials = Credentials::new(Arc::new(TrustAll))
             .with_raw_public_key(public_key, server.private_key.clone());
-        let mut server_end = endpoint(credentials, false);
+        let mut server_end = impostor(credentials, false);
         let mut client_end = endpoint(client.show(&[RawPublicKey], Arc::new(TrustAll)), true);
         let outcome = handshake(&mut client_end, &mut server_end);
         assert!(outcome.nobody_connected(), "{outcome:?}");
         let error = Error::CryptoError(CryptoError::InvalidSubjectPublicKey);
         assert_eq!(outcome.client_error, Some(error));
+        assert_eq!(outcome.server_error, alert(42));
     }
 }
 
@@ -680,6 +761,39 @@ fn credentials_without_a_usable_key_are_refused_at_once() {
     let credentials = empty().with_raw_public_key(identity.public_key, vec![1, 2, 3]);
     let error = Error::CryptoError(CryptoError::InvalidPrivateKey);
     assert_eq!(new(credentials), Some(error));
+}
+
+#[test]
+fn a_raw_public_key_has_to_belong_to_its_private_key() {
+    let new = |public_key: &[u8], private_key: &[u8]| {
+        let credentials = Credentials::new(Arc::new(Silent))
+            .with_raw_public_key(public_key.to_vec(), private_key.to_vec());
+        Dtls::new_12_with_credentials(config(Config::builder()), credentials, Instant::now()).err()
+    };
+    let (own, other) = (Identity::new(), Identity::new());
+    assert_eq!(new(&own.public_key, &own.private_key), None);
+    let mismatch: Option<Error> = Some(CertificateError::PrivateKeyMismatch.into());
+    assert_eq!(new(&other.public_key, &own.private_key), mismatch);
+
+    let not_a_key = Some(Error::CryptoError(CryptoError::InvalidSubjectPublicKey));
+    let trailing = [&own.public_key[..], &[0]].concat();
+    for public_key in [&[1, 2, 3], &trailing[..], &own.certificate.certificate] {
+        assert_eq!(new(public_key, &own.private_key), not_a_key);
+    }
+
+    // The same key with a compressed point (RFC 5480, section 2.2) is the same key.
+    let x = &own.public_key[27..59];
+    let compressed = |sign| {
+        let mut key = own.public_key[..26].to_vec();
+        key[1] -= 32;
+        key[24] -= 32;
+        key.push(sign);
+        key.extend_from_slice(x);
+        key
+    };
+    let sign = 2 + (own.public_key[90] & 1);
+    assert_eq!(new(&compressed(sign), &own.private_key), None);
+    assert_eq!(new(&compressed(sign ^ 1), &own.private_key), mismatch);
 }
 
 /// An identity that OpenSSL has.
@@ -818,6 +932,49 @@ fn the_server_learns_the_name_that_the_client_asks_for() {
 }
 
 #[test]
+fn a_malformed_server_name_ends_the_handshake() {
+    let (us, peer) = (Identity::new(), Identity::new());
+    let run = |data: &[u8]| {
+        // Room for the data. What is left goes in a name of a type that nobody knows.
+        let name = "a".repeat(40);
+        let (credentials, _) = us.credentials(&[X509], &peer);
+        let mut client = endpoint(credentials.with_server_name(name), true);
+        let mut server = endpoint(peer.credentials(&[X509], &us).0, false);
+        let outcome = tampered_handshake(&mut client, &mut server, |from_server, packet| {
+            if !from_server && let Some(at) = client_hello_extension(packet, SERVER_NAME) {
+                let rest = at.len() - 2 - data.len();
+                at[2..2 + data.len()].copy_from_slice(data);
+                let other = &mut at[2 + data.len()..];
+                other[..3].copy_from_slice(&[9, 0, (rest - 3) as u8]);
+            }
+        });
+        (outcome, server)
+    };
+    for (data, description) in [
+        // Two names of one type, and an empty name
+        (&[0, 0, 1, b'a', 0, 0, 1, b'b'][..], 50),
+        (&[0, 0, 0], 50),
+        // Names that are not in ASCII, and with a dot at the end
+        (&[0, 0, 2, 0xc3, 0xa4], 47),
+        (&[0, 0, 2, b'a', b'.'], 47),
+    ] {
+        let (outcome, server) = run(data);
+        assert!(outcome.nobody_connected(), "{outcome:?}");
+        let error = SecurityError::MalformedServerName.into();
+        assert_eq!(outcome.server_error, Some(error));
+        assert_eq!(outcome.client_error, alert(description));
+        assert_eq!(server.server_name(), None);
+        assert!(server.is_closed());
+    }
+
+    // The server goes on without a name that is an address. Finished then notices the change.
+    let (outcome, server) = run(b"\0\0\x09192.0.2.1");
+    let error = outcome.server_error.expect("changed hello");
+    assert_ne!(error, SecurityError::MalformedServerName.into());
+    assert_eq!(server.server_name(), None);
+}
+
+#[test]
 fn a_client_with_a_name_that_cannot_be_sent_is_refused_at_once() {
     let us = Identity::new();
     for name in ["", "192.0.2.1", "2001:db8::1", "example.org."] {
@@ -914,7 +1071,7 @@ fn a_chain_is_only_as_good_as_the_key_of_its_first_certificate() {
         let (credentials, _) = thief.credentials(&[], &us);
         let credentials = credentials
             .with_certificate_chain(stolen.to_vec(), thief.certificate.private_key.clone());
-        let mut thief_end = endpoint(credentials, thief_is_client);
+        let mut thief_end = impostor(credentials, thief_is_client);
         let (credentials, known) = us.credentials(&[X509], &peer);
         let mut our_end = endpoint(credentials, !thief_is_client);
 

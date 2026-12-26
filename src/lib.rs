@@ -560,10 +560,12 @@ impl Dtls {
     /// [`require_client_certificate`](ConfigBuilder::require_client_certificate) set to
     /// `false` does not ask, and then neither comes.
     ///
-    /// If the peer is refused, the call that found out returns an error. The alert that tells
-    /// the peer is then still to be sent: poll once more until [`Output::Timeout`].
+    /// If the peer is refused, or its signature is wrong, the call that found out returns an
+    /// error. The alert that tells the peer is then still to be sent: poll once more until
+    /// [`Output::Timeout`].
     ///
-    /// Fails if a private key cannot be read, and if there is no key and no certificate.
+    /// Fails if a private key cannot be read, if a raw public key is not one or not that of its
+    /// private key, and if there is no key and no certificate.
     pub fn new_12_with_credentials(
         config: Arc<Config>,
         credentials: Credentials,
@@ -669,6 +671,9 @@ impl Dtls {
     /// It is there once the client's hello was taken, if the client sent a name (RFC 6066,
     /// section 3). Nothing is known of the client then, so it can be any name.
     /// [`Credentials::with_server_name`] is how a client sends it.
+    ///
+    /// A name that is malformed ends the handshake. An IP address is not allowed as a name, but
+    /// some clients send one: it counts as no name.
     ///
     /// Always `None` with DTLS 1.3, and for a client.
     pub fn server_name(&self) -> Option<&str> {

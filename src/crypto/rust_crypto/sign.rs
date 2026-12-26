@@ -1,6 +1,7 @@
 //! Signing and key loading implementations using RustCrypto.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::str;
 
 use der::{Decode, Encode};
@@ -8,7 +9,7 @@ use ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::NistP256;
 use p384::NistP384;
 use p384::elliptic_curve::Generate;
-use pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
 use spki::{ObjectIdentifier, SubjectPublicKeyInfoOwned};
 use x509_cert::Certificate as X509Certificate;
 
@@ -107,6 +108,14 @@ impl SigningKeyTrait for EcdsaSigningKey {
     fn supported_hash_algorithms(&self) -> &[HashAlgorithm] {
         // PrehashSigner accepts any hash digest, so both work for either curve.
         &[HashAlgorithm::SHA256, HashAlgorithm::SHA384]
+    }
+
+    fn public_key(&self) -> Option<Vec<u8>> {
+        let der = match self {
+            EcdsaSigningKey::P256(key) => key.verifying_key().to_public_key_der(),
+            EcdsaSigningKey::P384(key) => key.verifying_key().to_public_key_der(),
+        };
+        Some(der.ok()?.into_vec())
     }
 }
 

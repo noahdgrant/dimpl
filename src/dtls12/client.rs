@@ -24,7 +24,7 @@ use crate::auto::HybridClientHello;
 use crate::buffer::{Buf, ToBuf};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Server;
-use crate::dtls12::auth::{CertificateAuth, Refusal};
+use crate::dtls12::auth::{CertificateAuth, proof_alert};
 use crate::dtls12::context::AuthMode;
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::{Body, CipherSuiteVec, ClientHello, ClientKeyExchange};
@@ -604,7 +604,7 @@ impl State {
             && auth.peer_type().is_none()
             && let Err(refusal) = auth.take_server_choice(chosen)
         {
-            return refuse(client, refusal);
+            return refuse(client, refusal.alert, refusal.error);
         }
 
         let maybe = client
@@ -654,7 +654,7 @@ impl State {
             crate::CryptoError::NoPrivateKeyConfigured,
         ))?;
         if let Err(refusal) = auth.verify_peer(&client.server_certificates) {
-            return refuse(client, refusal);
+            return refuse(client, refusal.alert, refusal.error);
         }
 
         Ok(Self::AwaitServerKeyExchange)
@@ -763,23 +763,19 @@ impl State {
         // Ensure the server's (hash, signature) pair was offered by the client
         let offered = SignatureAndHashAlgorithm::supported().contains(&signature_algorithm);
         if !offered {
-            return Err(Error::CryptoError(
-                crate::CryptoError::SignatureAlgorithmNotOfferedByClient,
-            )
-            .into());
+            let error = crate::CryptoError::SignatureAlgorithmNotOfferedByClient;
+            return refuse(client, proof_alert(&error), error);
         }
 
         // Ensure the signature algorithm is compatible with the cipher suite
         if let Some(expected_sig) = cipher_suite.signature_algorithm()
             && signature_algorithm.signature != expected_sig
         {
-            return Err(
-                Error::CryptoError(crate::CryptoError::SignatureAlgorithmMismatch {
-                    expected: expected_sig,
-                    actual: signature_algorithm.signature,
-                })
-                .into(),
-            );
+            let error = crate::CryptoError::SignatureAlgorithmMismatch {
+                expected: expected_sig,
+                actual: signature_algorithm.signature,
+            };
+            return refuse(client, proof_alert(&error), error);
         }
 
         // unwrap: is ok because we verify the order of the flight
@@ -791,11 +787,15 @@ impl State {
             signature_range: 0..signature_bytes.len(),
         };
 
-        client
-            .engine
-            .crypto_context_mut()
-            .verify_signature(&signed_data, &temp_signed, signature_bytes, cert_der)
-            .map_err(Error::CryptoError)?;
+        let verified = client.engine.crypto_context().verify_signature(
+            &signed_data,
+            &temp_signed,
+            signature_bytes,
+            cert_der,
+        );
+        if let Err(error) = verified {
+            return refuse(client, proof_alert(&error), error);
+        }
 
         trace!(
             "ServerKeyExchange signature verified: {:?}",
@@ -1378,10 +1378,10 @@ impl State {
 }
 
 /// End the handshake, and tell the server why.
-fn refuse<T>(client: &mut Client, refusal: Refusal) -> Result<T, InternalError> {
+fn refuse<T>(client: &mut Client, alert: u8, error: impl Into<Error>) -> Result<T, InternalError> {
     client.state = State::Closed;
-    client.engine.abort_with_alert(refusal.alert)?;
-    Err(Error::CertificateError(refusal.error).into())
+    client.engine.abort_with_alert(alert)?;
+    Err(error.into().into())
 }
 
 fn handshake_create_client_hello(

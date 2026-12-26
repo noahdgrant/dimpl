@@ -1153,7 +1153,7 @@ impl Engine {
 
     /// Abort the connection, and tell the peer why with a fatal alert.
     ///
-    /// Only for a handshake without keys yet, as the alert goes in epoch 0.
+    /// Only before our ChangeCipherSpec, as the alert goes in epoch 0.
     pub fn abort_with_alert(&mut self, description: u8) -> Result<(), Error> {
         self.abort();
         self.create_record(ContentType::Alert, 0, false, |body| {

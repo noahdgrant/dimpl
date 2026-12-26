@@ -2,6 +2,7 @@
 
 use core::str;
 
+use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
 use aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1_SIGNING;
 use aws_lc_rs::signature::KeyPair;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA384_ASN1};
@@ -80,6 +81,11 @@ impl SigningKey for EcdsaSigningKey {
         } else {
             panic!("Unsupported signing algorithm")
         }
+    }
+
+    fn public_key(&self) -> Option<Vec<u8>> {
+        let der: PublicKeyX509Der = self.key_pair.public_key().as_der().ok()?;
+        Some(der.as_ref().to_vec())
     }
 }
 

@@ -5,6 +5,7 @@ use core::fmt;
 use core::panic::{RefUnwindSafe, UnwindSafe};
 
 use arrayvec::ArrayVec;
+use zeroize::Zeroizing;
 
 use crate::DtlsCertificate;
 use crate::sync::Arc;
@@ -23,6 +24,8 @@ pub(crate) const MAX_TYPES: usize = 2;
 ///
 /// A configuration with a [`PskResolver`](crate::PskResolver) also allows its pre-shared keys, so
 /// a server can take both on one port. The verifier has no part in a session with a pre-shared key.
+///
+/// The private keys are wiped from memory when this is dropped, and so are those of each clone.
 ///
 /// ```no_run
 /// use std::sync::Arc;
@@ -69,7 +72,7 @@ pub(crate) struct Identity {
     pub(crate) certificate_type: CertificateType,
     /// The certificates in DER, that of the endpoint first, or only the public key.
     pub(crate) chain: Vec<Vec<u8>>,
-    pub(crate) private_key: Vec<u8>,
+    pub(crate) private_key: Zeroizing<Vec<u8>>,
 }
 
 /// Types in order of preference, without duplicates.
@@ -142,11 +145,14 @@ impl Credentials {
 
     /// Have a raw public key: a SubjectPublicKeyInfo in DER, and its private key as in
     /// [`DtlsCertificate`]. This replaces one that was set before.
+    ///
+    /// [`Dtls::new_12_with_credentials`](crate::Dtls::new_12_with_credentials) fails if the public
+    /// key is not one, or not that of the private key.
     pub fn with_raw_public_key(self, public_key: Vec<u8>, private_key: Vec<u8>) -> Self {
         self.with_identity(Identity {
             certificate_type: CertificateType::RawPublicKey,
             chain: vec![public_key],
-            private_key,
+            private_key: Zeroizing::new(private_key),
         })
     }
 
@@ -171,7 +177,7 @@ impl Credentials {
         self.with_identity(Identity {
             certificate_type: CertificateType::X509,
             chain,
-            private_key,
+            private_key: Zeroizing::new(private_key),
         })
     }
 
@@ -317,6 +323,14 @@ mod tests {
         assert_eq!(credentials.accepted()[..], [X509, RawPublicKey]);
         let credentials = credentials.accept(&[X509, X509]);
         assert_eq!(credentials.accepted()[..], [X509]);
+    }
+
+    #[test]
+    fn private_keys_are_wiped_on_drop() {
+        fn is_wiped(_: &impl zeroize::ZeroizeOnDrop) {}
+        let credentials = Credentials::new(Arc::new(TrustNobody));
+        let credentials = credentials.with_raw_public_key(vec![1], vec![2]);
+        is_wiped(&credentials.identities[0].private_key);
     }
 
     #[test]

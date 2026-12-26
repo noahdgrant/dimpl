@@ -235,6 +235,14 @@ pub trait SigningKey: CryptoSafe {
     /// aws-lc-rs) return only the locked hash; backends that support
     /// arbitrary prehash signing (e.g. RustCrypto) may return several.
     fn supported_hash_algorithms(&self) -> &[HashAlgorithm];
+
+    /// The public key of this key, as a DER-encoded SubjectPublicKeyInfo.
+    ///
+    /// It saves the signature that otherwise shows whether a raw public key belongs to this key.
+    /// The default is `None`, for backends that do not say.
+    fn public_key(&self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Active key exchange instance (ephemeral keypair for one handshake).

@@ -1,5 +1,9 @@
 # Unreleased
 
+  * DTLS 1.2: a wrong signature in the handshake is answered with an alert (decrypt_error) and closes the session
+  * `Credentials`: a raw public key that is not one or not that of the private key is refused, and private keys are
+    wiped on drop; new provided `SigningKey::public_key`
+  * DTLS 1.2: a malformed server name (RFC 6066) ends the handshake
   * Certificate chains for DTLS 1.2: `Credentials::with_certificate_chain`, and the verifier gets that of the peer
   * Server Name Indication (RFC 6066) for DTLS 1.2: `Credentials::with_server_name` and `Dtls::server_name`
   * Raw public keys (RFC 7250) for DTLS 1.2, and a verifier that decides on the peer during the handshake;
