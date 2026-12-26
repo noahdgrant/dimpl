@@ -60,6 +60,14 @@ where
         self.active = Some(active);
     }
 
+    /// Before the handshake: the TLS session that is to do it.
+    pub fn ssl_mut(&mut self) -> &mut Ssl {
+        match &mut self.state {
+            State::Init(ssl, _) => ssl,
+            _ => panic!("the handshake has started"),
+        }
+    }
+
     pub fn complete_handshake_until_block(&mut self) -> Result<bool, CryptoError> {
         if let Err(e) = self.handshaken() {
             if e.kind() == io::ErrorKind::WouldBlock {

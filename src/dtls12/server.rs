@@ -14,6 +14,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -36,7 +37,7 @@ use crate::dtls12::message::{Cookie, CurveType, DistinguishedName, ExchangeKeys,
 use crate::dtls12::message::{HashAlgorithm, HelloVerifyRequest, KeyExchangeAlgorithm};
 use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVersion, Random};
 use crate::dtls12::message::{SelectedTypes, ServerHello, SessionId, SignatureAlgorithm};
-use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId};
+use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId, parse_host_name};
 use crate::sync::Arc;
 use crate::timer::Timeout;
 use crate::{Config, Credentials, Error, InternalError, Output, SeededRng};
@@ -75,6 +76,9 @@ pub struct Server {
 
     /// Client's offered signature_algorithms (if any)
     client_signature_algorithms: Option<SignatureAndHashAlgorithmVec>,
+
+    /// The name of the server that the client wants, if it said so
+    server_name: Option<String>,
 
     /// Client random. Set by ClientHello.
     client_random: Option<Random>,
@@ -175,6 +179,7 @@ impl Server {
             client_supported_groups: None,
             client_signature_algorithms: None,
             client_random: None,
+            server_name: None,
             certificate_types: SelectedTypes::default(),
             client_certificates: Vec::with_capacity(3),
             defragment_buffer,
@@ -196,6 +201,11 @@ impl Server {
 
     pub(crate) fn state_name(&self) -> &'static str {
         self.state.name()
+    }
+
+    /// The name of the server that the client wants, if it said so.
+    pub fn server_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
     }
 
     pub fn is_closing(&self) -> bool {
@@ -505,6 +515,18 @@ impl State {
                 debug!("Negotiated SRTP profile: {:?}", profile);
             }
         }
+
+        // RFC 6066, section 3: we do not answer, as the name has no part in what we do. Only the
+        // application gets to know it. So a name that is malformed does not end the handshake.
+        let server_name = ch
+            .extensions
+            .iter()
+            .find(|ext| ext.extension_type == ExtensionType::ServerName)
+            .map(|ext| parse_host_name(ext.extension_data(&server.defragment_buffer)));
+        server.server_name = match server_name {
+            Some(Ok((_, Some(name)))) => Some(String::from(name)),
+            _ => None,
+        };
 
         // Store client's offers for later selection
         server.client_supported_groups = client_supported_groups;

@@ -37,6 +37,7 @@ pub use extensions::SignatureAlgorithmsExtension;
 pub use extensions::SupportedGroupsExtension;
 pub use extensions::UseSrtpExtension;
 pub use extensions::certificate_type::{OfferedTypes, SelectedTypes};
+pub use extensions::server_name::{is_host_name, parse_host_name, serialize_host_name};
 pub use extensions::use_srtp::{SrtpProfileId, SrtpProfileVec};
 pub use finished::Finished;
 pub use handshake::{Body, Handshake, HandshakeFragment, Header, MessageType};

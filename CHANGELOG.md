@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Server Name Indication (RFC 6066) for DTLS 1.2: `Credentials::with_server_name` and `Dtls::server_name`
   * Raw public keys (RFC 7250) for DTLS 1.2, and a verifier that decides on the peer during the handshake;
     new `Dtls::new_12_with_credentials` and `Output::PeerRawPublicKey`
   * Add the cipher suite `ECDHE_ECDSA_AES128_CCM_8` for DTLS 1.2

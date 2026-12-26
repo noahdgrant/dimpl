@@ -1,3 +1,4 @@
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -59,6 +60,7 @@ pub struct Credentials {
     pub(crate) identities: ArrayVec<Identity, MAX_TYPES>,
     accepted: Option<CertificateTypes>,
     pub(crate) verifier: Arc<dyn PeerVerifier>,
+    pub(crate) server_name: Option<String>,
 }
 
 /// One way in which an endpoint proves who it is.
@@ -134,6 +136,7 @@ impl Credentials {
             identities: ArrayVec::new(),
             accepted: None,
             verifier,
+            server_name: None,
         }
     }
 
@@ -168,6 +171,19 @@ impl Credentials {
     /// Unless this is set, they are the types that this endpoint has itself.
     pub fn accept(mut self, types: &[CertificateType]) -> Self {
         self.accepted = Some(distinct(types.iter().copied()));
+        self
+    }
+
+    /// The DNS name of the server that a client wants, which it tells the server at the start of
+    /// the handshake (RFC 6066, section 3). A server ignores its own.
+    ///
+    /// It is a full name, without a dot at its end. An IP address is not allowed, and one with
+    /// characters outside ASCII is written in its form that starts with `xn--`.
+    ///
+    /// Anybody on the way can read it. It is up to the [`PeerVerifier`] to check that the
+    /// certificate it gets is for this name.
+    pub fn with_server_name(mut self, name: impl Into<String>) -> Self {
+        self.server_name = Some(name.into());
         self
     }
 
@@ -215,6 +231,7 @@ impl fmt::Debug for Credentials {
         f.debug_struct("Credentials")
             .field("identities", &self.identities)
             .field("accepted", &self.accepted())
+            .field("server_name", &self.server_name)
             .finish_non_exhaustive()
     }
 }

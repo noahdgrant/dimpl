@@ -106,6 +106,11 @@ impl OsslDtlsImpl {
         self.tls.set_active(active);
     }
 
+    /// Send this name in the server_name extension of our ClientHello.
+    pub fn set_host_name(&mut self, name: &str) -> Result<(), CryptoError> {
+        Ok(self.tls.ssl_mut().set_hostname(name)?)
+    }
+
     pub fn is_active(&self) -> Option<bool> {
         self.tls.is_active()
     }

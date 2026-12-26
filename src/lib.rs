@@ -70,6 +70,9 @@
 //! it only ends as connected if the verifier trusts the peer, and the peer proved that it has the
 //! private key. The default verifier methods trust nobody.
 //!
+//! A client can say which server it wants, by its DNS name (Server Name Indication, [RFC 6066]):
+//! `Credentials::with_server_name`. The server gets it from `Dtls::server_name`.
+//!
 //! ## Sans‑IO integration model
 //! Drive the engine with three calls:
 //! - [`Dtls::handle_packet`][handle_packet] — feed an entire
@@ -255,6 +258,7 @@
 //! [output]: https://docs.rs/dimpl/latest/dimpl/enum.Output.html
 //! [RFC 5764]: https://www.rfc-editor.org/rfc/rfc5764
 //! [RFC 7714]: https://www.rfc-editor.org/rfc/rfc7714
+//! [RFC 6066]: https://www.rfc-editor.org/rfc/rfc6066
 //! [RFC 7250]: https://www.rfc-editor.org/rfc/rfc7250
 //! [RFC 7627]: https://www.rfc-editor.org/rfc/rfc7627
 //!
@@ -654,6 +658,20 @@ impl Dtls {
                 }
             }
             Inner::ClientPending(_) => None,
+        }
+    }
+
+    /// The DNS name of the server that the client asked for, for a DTLS 1.2 server.
+    ///
+    /// It is there once the client's hello was taken, if the client sent a name (RFC 6066,
+    /// section 3). Nothing is known of the client then, so it can be any name.
+    /// [`Credentials::with_server_name`] is how a client sends it.
+    ///
+    /// Always `None` with DTLS 1.3, and for a client.
+    pub fn server_name(&self) -> Option<&str> {
+        match self.inner.as_ref()? {
+            Inner::Server12(server) => server.server_name(),
+            _ => None,
         }
     }
 

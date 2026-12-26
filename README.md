@@ -77,6 +77,9 @@ Your `PeerVerifier` decides whether to trust the peer, during the handshake:
 it only ends as connected if the verifier trusts the peer, and the peer proved that it has the
 private key. The default verifier methods trust nobody.
 
+A client can say which server it wants, by its DNS name (Server Name Indication, [RFC 6066]):
+`Credentials::with_server_name`. The server gets it from `Dtls::server_name`.
+
 ### Sans‑IO integration model
 Drive the engine with three calls:
 - [`Dtls::handle_packet`][handle_packet] — feed an entire
@@ -261,6 +264,7 @@ Rust 1.89.0
 [output]: https://docs.rs/dimpl/latest/dimpl/enum.Output.html
 [RFC 5764]: https://www.rfc-editor.org/rfc/rfc5764
 [RFC 7714]: https://www.rfc-editor.org/rfc/rfc7714
+[RFC 6066]: https://www.rfc-editor.org/rfc/rfc6066
 [RFC 7250]: https://www.rfc-editor.org/rfc/rfc7250
 [RFC 7627]: https://www.rfc-editor.org/rfc/rfc7627
 

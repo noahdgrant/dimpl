@@ -5,9 +5,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use dimpl::SecurityError;
 use dimpl::certificate::generate_self_signed_certificate;
-use dimpl::{CertificateError, CertificateType, Config, ConfigBuilder, Credentials, CryptoError};
-use dimpl::{Dtls, DtlsCertificate, Error, PeerRejected, PeerVerifier, PskResolver, SecurityError};
+use dimpl::{CertificateError, CertificateType, Config, ConfigBuilder, ConfigError, Credentials};
+use dimpl::{CryptoError, Dtls, DtlsCertificate, Error, PeerRejected, PeerVerifier, PskResolver};
 
 use CertificateType::{RawPublicKey, X509};
 
@@ -18,6 +19,7 @@ use crate::ossl_helper::{OsslDtlsImpl, set_certificate_types};
 
 const CLIENT_HELLO: u8 = 1;
 const CERTIFICATE_VERIFY: u8 = 15;
+const SERVER_NAME: u16 = 0;
 const CLIENT_CERTIFICATE_TYPE: u16 = 19;
 const SERVER_CERTIFICATE_TYPE: u16 = 20;
 
@@ -780,4 +782,84 @@ fn a_client_without_the_type_that_openssl_asks_for_sends_none() {
     let mut dimpl = endpoint_with(only_ccm_8(), credentials.accept(&[X509]), true);
     let (outputs, passed) = handshake_with_ossl(&mut dimpl, &mut ossl);
     assert!(passed, "{outputs:?}");
+}
+
+#[test]
+fn the_server_learns_the_name_that_the_client_asks_for() {
+    let (us, peer) = (Identity::new(), Identity::new());
+    for name in [None, Some("leshan.example.org")] {
+        let (mut credentials, _) = us.credentials(&[X509], &peer);
+        if let Some(name) = name {
+            credentials = credentials.with_server_name(name);
+        }
+        let mut client = endpoint(credentials, true);
+        let (credentials, _) = peer.credentials(&[X509], &us);
+        let mut server = endpoint(credentials.with_server_name("not.sent"), false);
+        assert_eq!(server.server_name(), None);
+
+        let mut answers = 0;
+        let outcome = tampered_handshake(&mut client, &mut server, |from_server, packet| {
+            if from_server {
+                answers += server_hello_extension(packet, SERVER_NAME).iter().len();
+            } else if let Some(data) = client_hello_extension(packet, SERVER_NAME) {
+                let name = name.expect("no name to send");
+                // The length of the list, the type of the name, and its length.
+                assert_eq!(data[..5], [0, 21, 0, 0, 18]);
+                assert_eq!(&data[5..], name.as_bytes());
+            }
+        });
+        assert!(outcome.is_connected(), "{outcome:?}");
+        assert_eq!(server.server_name(), name);
+        assert_eq!(client.server_name(), None);
+        assert_eq!(answers, 0);
+    }
+}
+
+#[test]
+fn a_client_with_a_name_that_cannot_be_sent_is_refused_at_once() {
+    let us = Identity::new();
+    for name in ["", "192.0.2.1", "2001:db8::1", "example.org."] {
+        let (credentials, _) = us.credentials(&[X509], &us);
+        let credentials = credentials.with_server_name(name);
+        let dtls =
+            Dtls::new_12_with_credentials(config(Config::builder()), credentials, Instant::now());
+        assert_eq!(
+            dtls.err(),
+            Some(ConfigError::InvalidServerName.into()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn openssl_reads_our_server_name_and_we_read_its_own() {
+    let us = Identity::new();
+    for active in [true, false] {
+        let (peer, cert) = ossl_identity();
+        let seen = Arc::new(Mutex::new(None));
+        let seen_by_ossl = Arc::clone(&seen);
+        let mut ossl = OsslDtlsImpl::new_configured(cert, CCM_8, |ctx| {
+            // OpenSSL then says in its ServerHello that it used the name.
+            ctx.set_servername_callback(move |ssl, _alert| {
+                let name = ssl.servername(openssl::ssl::NameType::HOST_NAME);
+                *seen_by_ossl.lock().unwrap() = name.map(String::from);
+                Ok(())
+            });
+        })
+        .expect("OpenSSL endpoint");
+        let (credentials, _) = us.credentials(&[X509], &peer);
+        let credentials = credentials.with_server_name("from.dimpl.example");
+        let mut dimpl = endpoint_with(only_ccm_8(), credentials, active);
+        if !active {
+            ossl.set_host_name("from.openssl.example").expect("name");
+        }
+
+        let (outputs, passed) = handshake_with_ossl(&mut dimpl, &mut ossl);
+        assert!(passed, "client {active}: {outputs:?}");
+        if active {
+            assert_eq!(seen.lock().unwrap().as_deref(), Some("from.dimpl.example"));
+        } else {
+            assert_eq!(dimpl.server_name(), Some("from.openssl.example"));
+        }
+    }
 }

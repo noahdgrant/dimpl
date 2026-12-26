@@ -573,6 +573,8 @@ pub enum ConfigError {
     InvalidHandshakeTimeout,
     /// The initial flight RTO is zero or greater than 3650 days.
     InvalidFlightStartRto,
+    /// The server name is not a DNS name, or it is an IP address.
+    InvalidServerName,
     /// The SRTP profile list contains duplicates.
     InvalidSrtpProfiles,
     /// Cipher-suite filtering removed every available suite.
@@ -1288,6 +1290,9 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidFlightStartRto => {
                 write!(f, "flight_start_rto must be nonzero and at most 3650 days")
+            }
+            Self::InvalidServerName => {
+                write!(f, "server_name must be a DNS name without a dot at its end")
             }
             Self::InvalidSrtpProfiles => {
                 write!(f, "srtp_profiles must contain no duplicates")

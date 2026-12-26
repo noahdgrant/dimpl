@@ -1,5 +1,6 @@
 pub mod certificate_type;
 pub mod ec_point_formats;
+pub mod server_name;
 pub mod signature_algorithms;
 pub mod supported_groups;
 pub mod use_srtp;

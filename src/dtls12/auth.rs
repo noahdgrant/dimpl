@@ -12,8 +12,9 @@ use crate::credentials::{PeerRejected, PeerVerifier};
 use crate::crypto::SigningKey;
 use crate::dtls12::client::{CertificateStates, certificate_states};
 use crate::dtls12::message::{Dtls12CipherSuite, ExtensionType, OfferedTypes, SelectedTypes};
+use crate::dtls12::message::{is_host_name, serialize_host_name};
 use crate::sync::Arc;
-use crate::{CertificateError, Config, DtlsCertificate, Error};
+use crate::{CertificateError, Config, ConfigError, DtlsCertificate, Error};
 
 /// Alerts of RFC 5246, section 7.2.
 const UNSUPPORTED_CERTIFICATE: u8 = 43;
@@ -106,8 +107,15 @@ impl CertificateAuth {
             return Err(Error::CertificateError(CertificateError::NoCredentials));
         }
         let own = own_types(&identities);
+        let mut client_hello_extensions = certificate_type_extensions(&own, &accepted);
+        if let Some(name) = credentials.server_name {
+            if !is_host_name(&name) {
+                return Err(ConfigError::InvalidServerName.into());
+            }
+            client_hello_extensions.push((ExtensionType::ServerName, serialize_host_name(&name)));
+        }
         Ok(CertificateAuth {
-            client_hello_extensions: certificate_type_extensions(&own, &accepted),
+            client_hello_extensions,
             identities,
             accepted,
             verifier: Some(credentials.verifier),
