@@ -690,6 +690,17 @@ mod tests {
         AuthMode::Certificate(Box::new(CertificateAuth::new(cert, config, "Client")))
     }
 
+    fn every_suite() -> Vec<Dtls12CipherSuite> {
+        let cbc: &[u16] = if cfg!(feature = "cbc") {
+            &[0xC023, 0x00AE]
+        } else {
+            &[]
+        };
+        let cbc = cbc.iter().map(|suite| Dtls12CipherSuite::from_u16(*suite));
+        let others = Dtls12CipherSuite::supported().iter().copied();
+        others.chain(cbc).collect()
+    }
+
     #[test]
     #[cfg(feature = "rcgen")]
     fn certificate_mode_rejects_psk_suites() {
@@ -697,7 +708,7 @@ mod tests {
         let auth = cert_auth_mode(&config);
         let ctx = CryptoContext::new(auth, config);
 
-        for suite in Dtls12CipherSuite::supported() {
+        for suite in &every_suite() {
             if suite.is_psk() {
                 assert!(
                     !ctx.is_cipher_suite_compatible(*suite),
@@ -717,7 +728,7 @@ mod tests {
 
         // At least one ECDHE_ECDSA suite should be compatible
         assert!(
-            Dtls12CipherSuite::supported()
+            every_suite()
                 .iter()
                 .filter(|s| !s.is_psk())
                 .any(|s| ctx.is_cipher_suite_compatible(*s)),
@@ -730,7 +741,7 @@ mod tests {
         let config = Arc::new(Config::default());
         let ctx = CryptoContext::new(AuthMode::Psk, config);
 
-        for suite in Dtls12CipherSuite::supported() {
+        for suite in &every_suite() {
             if !suite.is_psk() {
                 assert!(
                     !ctx.is_cipher_suite_compatible(*suite),
@@ -747,7 +758,7 @@ mod tests {
         let ctx = CryptoContext::new(AuthMode::Psk, config);
 
         assert!(
-            Dtls12CipherSuite::supported()
+            every_suite()
                 .iter()
                 .filter(|s| s.is_psk())
                 .any(|s| ctx.is_cipher_suite_compatible(*s)),

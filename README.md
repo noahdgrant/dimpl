@@ -92,8 +92,9 @@ two, with AES-128 and HMAC-SHA256. They stay off until `ConfigBuilder::dtls12_ci
 A server takes any other suite that it has in common with the client first. A client never offers them.
 
 Encrypt-then-MAC ([RFC 7366]) is used if the client offers it. Without it, padding and MAC are checked
-by code with no branch and no memory access that depends on them, against attacks such as Lucky Thirteen
-([RFC 7457], section 2.4). The documentation of `dtls12_cipher_suites` says what that does not promise.
+by code that is written with no branch and no memory access that depends on them, against attacks such as
+Lucky Thirteen ([RFC 7457], section 2.4). A compiler does not guarantee that it stays so: the
+documentation of `dtls12_cipher_suites` says what is not promised.
 
 ### Sans‑IO integration model
 Drive the engine with three calls:

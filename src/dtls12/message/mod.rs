@@ -58,7 +58,11 @@ pub use wrapped::{Asn1Cert, DistinguishedName};
 use nom::IResult;
 use nom::number::complete::{be_u8, be_u16};
 
-pub type CipherSuiteVec = ArrayVec<Dtls12CipherSuite, { Dtls12CipherSuite::supported().len() }>;
+pub type CipherSuiteVec = ArrayVec<Dtls12CipherSuite, MAX_CIPHER_SUITES>;
+
+/// Those of `Dtls12CipherSuite::supported()`, and the two with CBC.
+const MAX_CIPHER_SUITES: usize =
+    Dtls12CipherSuite::supported().len() + if cfg!(feature = "cbc") { 2 } else { 0 };
 
 /// Supported TLS 1.2 cipher suites for DTLS.
 #[repr(transparent)]
@@ -184,6 +188,9 @@ impl Dtls12CipherSuite {
     }
 
     /// All supported cipher suites in server preference order.
+    ///
+    /// Those with CBC of the `cbc` feature are not among them, so that a config only has them if it
+    /// names them itself.
     pub const fn all() -> &'static [Dtls12CipherSuite] {
         &[
             Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384,
@@ -192,10 +199,6 @@ impl Dtls12CipherSuite {
             Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8,
             Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256,
             Dtls12CipherSuite::PSK_AES128_CCM_8,
-            #[cfg(feature = "cbc")]
-            Dtls12CipherSuite::ECDHE_ECDSA_AES128_CBC_SHA256,
-            #[cfg(feature = "cbc")]
-            Dtls12CipherSuite::PSK_AES128_CBC_SHA256,
         ]
     }
 
@@ -255,12 +258,14 @@ impl Dtls12CipherSuite {
         }
     }
 
-    /// Returns true if this cipher suite is supported by this implementation.
+    /// Returns true if this cipher suite is supported by this implementation, also if it is one
+    /// with CBC of the `cbc` feature.
     pub fn is_supported(&self) -> bool {
-        Self::supported().contains(self)
+        Self::supported().contains(self) || self.is_cbc()
     }
 
-    /// Supported DTLS 1.2 cipher suites in server preference order.
+    /// Supported DTLS 1.2 cipher suites in server preference order. As in [`all`](Self::all), none
+    /// has CBC.
     pub const fn supported() -> &'static [Dtls12CipherSuite] {
         Self::all()
     }
@@ -466,6 +471,19 @@ mod tests {
         let unknown = Dtls12CipherSuite::from_u16(0xFFFF);
         assert_eq!(unknown.as_u16(), 0xFFFF);
         assert!(unknown.is_unknown());
+    }
+
+    #[cfg(feature = "cbc")]
+    #[test]
+    fn suites_with_cbc_are_supported_but_not_among_all() {
+        for suite in [
+            Dtls12CipherSuite::ECDHE_ECDSA_AES128_CBC_SHA256,
+            Dtls12CipherSuite::PSK_AES128_CBC_SHA256,
+        ] {
+            assert!(suite.is_supported() && suite.is_cbc() && !suite.is_unknown());
+            assert!(!Dtls12CipherSuite::all().contains(&suite));
+            assert!(!Dtls12CipherSuite::supported().contains(&suite));
+        }
     }
 
     #[test]

@@ -580,7 +580,7 @@ impl ConfigBuilder {
     /// `PSK_AES128_CBC_SHA256`, for a server that has to serve clients without
     /// anything better, as an LwM2M server does. They are off unless this list
     /// names them, because their design allows attacks that AEAD suites do not
-    /// have (RFC 7457, section 2.4):
+    /// have (RFC 7457, section 2.4). `Dtls12CipherSuite::all()` has neither.
     ///
     /// - A server only chooses one if it has no other suite in common with the
     ///   client, wherever it is in this list.
@@ -590,7 +590,7 @@ impl ConfigBuilder {
     /// - Otherwise the MAC does not cover the padding. A server that shows what
     ///   is wrong with a forged record, if only by how long it takes, then
     ///   gives away what is in other records. Here every wrong record is
-    ///   dropped in silence. The code that checks padding and MAC has no
+    ///   dropped in silence. The code that checks padding and MAC is written with no
     ///   branch, index or number of hashed blocks that depends on them, only
     ///   on the length of the record, which anyone sees.
     ///

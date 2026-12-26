@@ -10,13 +10,18 @@
 //! - no branch, no memory address and no loop count depends on the padding or on the MAC;
 //! - the number of SHA-256 blocks only depends on the length of the record;
 //! - whether the padding was wrong, or the MAC, is the same error, at the same point.
+//!
+//! That is how it is written. A compiler does not guarantee that it stays so.
 
 use alloc::boxed::Box;
 
 use aes::Aes128;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+#[cfg(not(test))]
 use sha2::block_api::compress256;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess};
+#[cfg(test)]
+use tests::compress256;
 
 use super::{Aad, Buf, Cipher, Dtls12CipherSuite, HashAlgorithm, SupportedDtls12CipherSuite};
 use crate::types::{ContentType, Sequence};
@@ -321,11 +326,23 @@ fn mac_at(plaintext: &[u8], start: u32) -> [u8; MAC_LEN] {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use openssl::hash::MessageDigest;
     use openssl::pkey::PKey;
     use openssl::sign::Signer;
 
     use super::*;
+
+    std::thread_local! {
+        static HASHED_BLOCKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// That of `sha2`, which also counts.
+    pub(super) fn compress256(state: &mut [u32; 8], blocks: &[[u8; HASH_BLOCK_LEN]]) {
+        HASHED_BLOCKS.set(HASHED_BLOCKS.get() + blocks.len());
+        sha2::block_api::compress256(state, blocks);
+    }
 
     const TYPE: ContentType = ContentType::ApplicationData;
     const SEQUENCE: Sequence = Sequence {
@@ -499,6 +516,53 @@ mod tests {
                 *plaintext.last_mut().expect("padding") = wrong;
                 assert_eq!(decrypt(&fragment(&plaintext, false), false), refused());
             }
+        }
+    }
+
+    /// Without encrypt-then-MAC, a refusal may not come earlier for one reason than for another. A
+    /// return before the MAC, or fewer blocks for a shorter content, shows in this count. Branches
+    /// that hash as much do not: only a trace of the instructions, or timing, can show those.
+    #[test]
+    fn every_record_of_one_length_hashes_the_same_number_of_blocks() {
+        let hashed = |plaintext: &[u8]| {
+            let mut record = fragment(plaintext, false);
+            let cipher = cipher(false);
+            HASHED_BLOCKS.set(0);
+            let result = cipher.decrypt(TYPE, SEQUENCE, &mut record);
+            (HASHED_BLOCKS.get(), result)
+        };
+        for len in (48..=512).step_by(BLOCK_LEN) {
+            // The header, the longest content, 0x80 and the length. Then the outer hash.
+            let expected = (HEADER_LEN + len - MAC_LEN - 1 + 9).div_ceil(HASH_BLOCK_LEN) + 1;
+            for padding in 0..=MAX_PADDING.min(len - MAC_LEN - 1) {
+                let content = len - MAC_LEN - 1 - padding;
+                let mut good = vec![0x5a; content];
+                good.extend(reference_mac(&good));
+                let good = padded(good, padding);
+                assert_eq!(hashed(&good), (expected, Ok(content)));
+
+                let last = len - 1;
+                for wrong_at in [content, last - padding, last] {
+                    let mut wrong = good.clone();
+                    wrong[wrong_at] ^= 0x80;
+                    assert_eq!(hashed(&wrong), (expected, refused()), "{wrong_at} of {len}");
+                }
+            }
+            assert_eq!(hashed(&vec![0xff; len]), (expected, refused()));
+        }
+    }
+
+    /// The MAC is checked before anything is decrypted (RFC 7366, section 3).
+    #[test]
+    fn with_encrypt_then_mac_a_refused_record_stays_as_it_was() {
+        let good = fragment(&padded(vec![1; 20], 11), true);
+        for at in 0..good.len() {
+            let mut wrong = good.clone();
+            wrong[at] ^= 1;
+            let before = wrong.clone();
+            let result = cipher(true).decrypt(TYPE, SEQUENCE, &mut wrong);
+            assert_eq!(result, refused());
+            assert_eq!(wrong, before, "byte {at}");
         }
     }
 

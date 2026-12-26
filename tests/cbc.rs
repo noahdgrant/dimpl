@@ -242,9 +242,10 @@ fn an_alert_of_the_client_closes_the_session() {
 
 #[test]
 fn records_have_new_ivs_and_the_length_they_should() {
-    for encrypt_then_mac in [false, true] {
+    // Those of all sessions: one that follows from the sequence number would be there twice.
+    let mut ivs = Vec::new();
+    for encrypt_then_mac in [false, true, false, true] {
         let (mut server, session) = session(encrypt_then_mac);
-        let mut ivs = Vec::new();
         for len in 0..70 {
             server.send_application_data(&vec![7; len]).expect("send");
             let sent = records(&poll(&mut server).packets);
@@ -254,10 +255,10 @@ fn records_have_new_ivs_and_the_length_they_should() {
             assert_eq!(session.theirs.open(&sent[0]), vec![7; len]);
             ivs.push(sent[0][HEADER_LEN..][..IV_LEN].to_vec());
         }
-        ivs.sort();
-        ivs.dedup();
-        assert_eq!(ivs.len(), 70);
     }
+    ivs.sort();
+    ivs.dedup();
+    assert_eq!(ivs.len(), 4 * 70);
 }
 
 /// Records share a datagram as long as the longest padding would fit.
@@ -360,6 +361,11 @@ fn they_are_off_unless_the_config_names_them() {
     let expected = dimpl::SecurityError::NoMutuallyAcceptableCipherSuite;
     assert_eq!(error, Error::SecurityError(expected));
 
+    // All suites are those without CBC, whoever turns the feature on.
+    let config = Config::builder().dtls12_cipher_suites(Dtls12CipherSuite::all());
+    let config = config.with_psk_server(None, resolver()).build();
+    assert!(!has_cbc(&config.expect("config")));
+
     // Named first, they still come last, and that for pre-shared keys only with a resolver.
     let named = [PSK_CBC, ECDSA_CBC, PSK_CCM];
     let config = || Config::builder().dtls12_cipher_suites(&named);
@@ -376,6 +382,19 @@ fn they_are_off_unless_the_config_names_them() {
             .supported_cipher_suites()
             .all(|cs| !cs.suite().is_cbc())
     );
+}
+
+#[test]
+fn a_client_can_offer_every_suite_there_is() {
+    let others = Dtls12CipherSuite::all().iter().copied();
+    let suites = others.chain([ECDSA_CBC, PSK_CBC]);
+    let suites: Vec<_> = suites.map(|suite| suite.as_u16()).collect();
+    let mut server = psk_server_with(builder(&[PSK_CBC]));
+    let every = Offer {
+        suites: &suites,
+        ..offer(true)
+    };
+    assert!(connect(&mut server, &every, PSK).is_some());
 }
 
 #[test]
