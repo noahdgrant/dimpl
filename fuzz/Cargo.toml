@@ -50,3 +50,10 @@ path = "fuzz_targets/fuzz_psk_client.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_credentials"
+path = "fuzz_targets/fuzz_credentials.rs"
+test = false
+doc = false
+bench = false
