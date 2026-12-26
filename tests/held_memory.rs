@@ -60,8 +60,8 @@ enum Endpoint {
     PskServer12,
     PskServer12WithoutCookie,
     CertificateClient12,
-    RawKeyClient12,
-    RawKeyServer12WithoutCookie,
+    CredentialsClient12,
+    CredentialsServer12WithoutCookie,
     Client13,
     Server13,
     AutoServer,
@@ -72,8 +72,8 @@ const ENDPOINTS: [Endpoint; 9] = [
     Endpoint::PskServer12,
     Endpoint::PskServer12WithoutCookie,
     Endpoint::CertificateClient12,
-    Endpoint::RawKeyClient12,
-    Endpoint::RawKeyServer12WithoutCookie,
+    Endpoint::CredentialsClient12,
+    Endpoint::CredentialsServer12WithoutCookie,
     Endpoint::Client13,
     Endpoint::Server13,
     Endpoint::AutoServer,
@@ -87,11 +87,15 @@ impl PskResolver for FixedPsk {
     }
 }
 
-/// A public key is no secret, so a forger can show one that is trusted.
+/// Keys and certificates are no secret, so a forger can show ones that are trusted.
 struct TrustAll;
 
 impl PeerVerifier for TrustAll {
     fn verify_raw_public_key(&self, _public_key: &[u8]) -> Result<(), PeerRejected> {
+        Ok(())
+    }
+
+    fn verify_certificate(&self, _chain: &[&[u8]]) -> Result<(), PeerRejected> {
         Ok(())
     }
 }
@@ -108,7 +112,7 @@ fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
             .dtls12_cipher_suites(&psk_suite)
             .use_server_cookie(matches!(endpoint, Endpoint::PskServer12))
             .with_psk_server(None, Arc::new(FixedPsk)),
-        Endpoint::RawKeyServer12WithoutCookie => config.use_server_cookie(false),
+        Endpoint::CredentialsServer12WithoutCookie => config.use_server_cookie(false),
         _ => config,
     };
     let config = Arc::new(config.build().expect("config"));
@@ -118,10 +122,11 @@ fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
             Dtls::new_12_psk(config, now)
         }
         Endpoint::CertificateClient12 => Dtls::new_12(config, certificate, now),
-        Endpoint::RawKeyClient12 | Endpoint::RawKeyServer12WithoutCookie => {
+        Endpoint::CredentialsClient12 | Endpoint::CredentialsServer12WithoutCookie => {
             // What the key says of itself does not matter here.
             let credentials = Credentials::new(Arc::new(TrustAll))
-                .with_raw_public_key(vec![0x30], certificate.private_key);
+                .with_raw_public_key(vec![0x30], certificate.private_key.clone())
+                .with_certificate(certificate);
             Dtls::new_12_with_credentials(config, credentials, now).expect("credentials")
         }
         Endpoint::Client13 | Endpoint::Server13 => Dtls::new_13(config, certificate, now),
@@ -131,7 +136,7 @@ fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
         endpoint,
         Endpoint::PskClient12
             | Endpoint::CertificateClient12
-            | Endpoint::RawKeyClient12
+            | Endpoint::CredentialsClient12
             | Endpoint::Client13
     ));
     dtls.handle_timeout(now).expect("start");
@@ -409,16 +414,47 @@ fn server_hello(suite: [u8; 2], known: &[u8], unknown: usize) -> Vec<u8> {
     out
 }
 
+/// What the peer shows of itself.
+#[derive(Clone, Copy, Debug)]
+enum Shown {
+    Nothing,
+    RawKey,
+    /// With this many certificates.
+    Chain(usize),
+}
+
+impl Shown {
+    /// A Certificate message of about `size` bytes.
+    fn message(self, size: usize) -> Vec<u8> {
+        match self {
+            Shown::Nothing => Vec::new(),
+            Shown::RawKey => vector(3, &vec![0x30; size]),
+            Shown::Chain(count) => {
+                let certificate = vector(3, &vec![0x30; size / count - 3]);
+                vector(3, &certificate.repeat(count))
+            }
+        }
+    }
+
+    /// The extension of RFC 7250 with this number, with `data` if it is needed.
+    fn extension(self, number: u8, data: &[u8]) -> Vec<u8> {
+        match self {
+            Shown::RawKey => [&[0, number], &vector(2, data)[..]].concat(),
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// A peer that nobody has authenticated can also send whole messages. They are
 /// put together, and kept for the hash of the handshake.
 ///
 /// Here each nearly fills the limit. Before and after each, pieces of later
 /// messages fill what is left in the queue, and the buffers to be used again.
-fn forged_flight(endpoint: Endpoint, limit: usize) -> Held {
+fn forged_flight(endpoint: Endpoint, shown: Shown, limit: usize) -> Held {
     let room = limit - 400;
     let psk_suite = [0xc0, 0xa8];
     let ecdsa_suite = [0xc0, 0x2b];
-    let raw_key = vector(3, &vec![0x30; room - 20]);
+    let certificate = shown.message(room - 20);
     // The proof of the private key, which is wrong, and as large as it can be.
     let proof = [&[4, 3], &vector(2, &vec![0; room - 200])[..]].concat();
     let server_key_exchange = [&[3, 0, 23], &vector(1, &public_key())[..], &proof].concat();
@@ -434,31 +470,22 @@ fn forged_flight(endpoint: Endpoint, limit: usize) -> Held {
                 (16, vector(2, &vec![b'i'; room - 20])),
             ]
         }
-        Endpoint::CertificateClient12 => {
-            let certificate = vector(3, &vec![0x30; room - 20]);
-            vec![
-                (2, server_hello(ecdsa_suite, &[], room - 60)),
-                (CERTIFICATE, vector(3, &certificate)),
-                (SERVER_KEY_EXCHANGE, server_key_exchange),
-            ]
-        }
-        Endpoint::RawKeyClient12 => {
-            // server_certificate_type
-            let known = [0, 20, 0, 1, 2];
+        Endpoint::CertificateClient12 | Endpoint::CredentialsClient12 => {
+            let known = shown.extension(20, &[2]);
             vec![
                 (2, server_hello(ecdsa_suite, &known, room - 60)),
-                (CERTIFICATE, raw_key),
+                (CERTIFICATE, certificate),
                 (SERVER_KEY_EXCHANGE, server_key_exchange),
             ]
         }
-        Endpoint::RawKeyServer12WithoutCookie => {
+        Endpoint::CredentialsServer12WithoutCookie => {
             let mut known = vec![0, 10, 0, 4, 0, 2, 0, 23]; // P-256
             known.extend([0, 13, 0, 4, 0, 2, 4, 3]); // ECDSA with SHA-256
-            known.extend([0, 19, 0, 2, 1, 2]); // client_certificate_type
-            known.extend([0, 20, 0, 2, 1, 2]); // server_certificate_type
+            known.extend(shown.extension(19, &[1, 2])); // client_certificate_type
+            known.extend(shown.extension(20, &[1, 2])); // server_certificate_type
             vec![
                 (1, client_hello(ecdsa_suite, &known, room - 100)),
-                (CERTIFICATE, raw_key),
+                (CERTIFICATE, certificate),
                 (16, vector(1, &public_key())),
                 (CERTIFICATE_VERIFY, proof),
             ]
@@ -489,8 +516,8 @@ fn forged_flight(endpoint: Endpoint, limit: usize) -> Held {
     // Copies, so that what the endpoint holds is all that changes.
     let most = most_held(&mut dtls, datagrams.iter().cloned());
     let state = match endpoint {
-        Endpoint::CertificateClient12 | Endpoint::RawKeyClient12 => "AwaitServerKeyExchange",
-        Endpoint::RawKeyServer12WithoutCookie => "AwaitCertificateVerify",
+        Endpoint::CertificateClient12 | Endpoint::CredentialsClient12 => "AwaitServerKeyExchange",
+        Endpoint::CredentialsServer12WithoutCookie => "AwaitCertificateVerify",
         _ => "AwaitChangeCipherSpec",
     };
     assert!(format!("{dtls:?}").contains(state), "{dtls:?}");
@@ -499,22 +526,29 @@ fn forged_flight(endpoint: Endpoint, limit: usize) -> Held {
 
 #[test]
 fn a_forged_flight_of_large_messages_is_bounded() {
-    for (endpoint, quarters) in [
-        (Endpoint::PskClient12, (17, 23)),
-        (Endpoint::PskServer12WithoutCookie, (19, 23)),
-        (Endpoint::CertificateClient12, (24, 35)),
-        (Endpoint::RawKeyClient12, (24, 35)),
-        (Endpoint::RawKeyServer12WithoutCookie, (24, 35)),
+    use Endpoint::{CertificateClient12, CredentialsClient12, CredentialsServer12WithoutCookie};
+
+    for (endpoint, shown, quarters) in [
+        (Endpoint::PskClient12, Shown::Nothing, (17, 23)),
+        (Endpoint::PskServer12WithoutCookie, Shown::Nothing, (19, 23)),
+        (CertificateClient12, Shown::Chain(1), (24, 35)),
+        (CertificateClient12, Shown::Chain(32), (24, 35)),
+        (CredentialsClient12, Shown::RawKey, (24, 35)),
+        (CredentialsClient12, Shown::Chain(3), (24, 35)),
+        (CredentialsClient12, Shown::Chain(32), (24, 35)),
+        (CredentialsServer12WithoutCookie, Shown::RawKey, (24, 35)),
+        (CredentialsServer12WithoutCookie, Shown::Chain(3), (24, 35)),
+        (CredentialsServer12WithoutCookie, Shown::Chain(32), (24, 35)),
     ] {
         for limit in [2048, SMALL_LIMIT, 8192, 60_000] {
-            let what = format!("{endpoint:?}, forged flight");
+            let what = format!("{endpoint:?}, forged flight, {shown:?}");
             // A server with certificates also has its own, its key exchange, and what it knows of
             // each certificate of the client.
             let rest = match endpoint {
-                Endpoint::RawKeyServer12WithoutCookie => 3 * 1024,
+                Endpoint::CredentialsServer12WithoutCookie => 4 * 1024,
                 _ => 1024,
             };
-            let most = forged_flight(endpoint, limit);
+            let most = forged_flight(endpoint, shown, limit);
             most.assert_within_and(rest, quarters, limit, &what);
         }
     }

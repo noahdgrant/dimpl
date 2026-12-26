@@ -152,10 +152,26 @@ impl Credentials {
 
     /// Have a certificate. This replaces one that was set before.
     pub fn with_certificate(self, certificate: DtlsCertificate) -> Self {
+        self.with_certificate_chain(vec![certificate.certificate], certificate.private_key)
+    }
+
+    /// Have a certificate that the peer can follow to an authority that it knows. This replaces
+    /// one that was set before.
+    ///
+    /// `chain` has certificates in DER: first that of `private_key`, then the one that signed it,
+    /// and so on. The authority at the end can be left out (RFC 5246, section 7.4.2). The chain is
+    /// sent as it is, and a dimpl peer takes at most 32 certificates.
+    ///
+    /// It has to fit in [`ConfigBuilder::max_queue_tx`](crate::ConfigBuilder::max_queue_tx)
+    /// datagrams with the rest of the flight, or the handshake ends with
+    /// [`Error::TransmitQueueFull`](crate::Error::TransmitQueueFull). The peer must have memory
+    /// for it, too: see
+    /// [`ConfigBuilder::max_queue_rx_bytes`](crate::ConfigBuilder::max_queue_rx_bytes).
+    pub fn with_certificate_chain(self, chain: Vec<Vec<u8>>, private_key: Vec<u8>) -> Self {
         self.with_identity(Identity {
             certificate_type: CertificateType::X509,
-            chain: vec![certificate.certificate],
-            private_key: certificate.private_key,
+            chain,
+            private_key,
         })
     }
 

@@ -80,6 +80,9 @@ private key. The default verifier methods trust nobody.
 A client can say which server it wants, by its DNS name (Server Name Indication, [RFC 6066]):
 `Credentials::with_server_name`. The server gets it from `Dtls::server_name`.
 
+A certificate can come with those that lead to an authority: `Credentials::with_certificate_chain`.
+The `PeerVerifier` gets the whole chain of the peer. dimpl does not check that it leads anywhere.
+
 ### Sans‑IO integration model
 Drive the engine with three calls:
 - [`Dtls::handle_packet`][handle_packet] — feed an entire

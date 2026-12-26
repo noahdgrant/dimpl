@@ -1,5 +1,6 @@
 # Unreleased
 
+  * Certificate chains for DTLS 1.2: `Credentials::with_certificate_chain`, and the verifier gets that of the peer
   * Server Name Indication (RFC 6066) for DTLS 1.2: `Credentials::with_server_name` and `Dtls::server_name`
   * Raw public keys (RFC 7250) for DTLS 1.2, and a verifier that decides on the peer during the handshake;
     new `Dtls::new_12_with_credentials` and `Output::PeerRawPublicKey`

@@ -393,15 +393,16 @@ impl ConfigBuilder {
     /// * A forged flight of DTLS 1.2, with messages that each fill the limit,
     ///   makes it keep up to 5 times the limit with pre-shared keys. The peak is
     ///   6 times the limit. With certificates or raw public keys it keeps up to 6
-    ///   times the limit and the peak is 9 times.
+    ///   times the limit, however long the chain is, and the peak is 9 times.
     ///
     /// These were measured, without the packet that is being handled, and with
-    /// 1 KiB more at most for what does not grow with the limit. It is 3 KiB for
+    /// 1 KiB more at most for what does not grow with the limit. It is 4 KiB for
     /// a server that takes certificates or raw public keys.
     ///
     /// The largest flight of the peer must fit, with some hundred bytes more
     /// for each packet. A small device that only uses pre-shared keys can do
-    /// with 4 KiB. Certificates need more. Defaults to 64 KiB.
+    /// with 4 KiB. Certificates need more, and chains of them most. Defaults to
+    /// 64 KiB.
     pub fn max_queue_rx_bytes(mut self, max_queue_rx_bytes: usize) -> Self {
         self.max_queue_rx_bytes = max_queue_rx_bytes;
         self

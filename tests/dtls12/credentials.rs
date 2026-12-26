@@ -698,7 +698,7 @@ fn ossl_identity() -> (Identity, OsslDtlsCert) {
 }
 
 /// Run a handshake with OpenSSL, and send data both ways. Returns what dimpl said, and whether
-/// both ends connected.
+/// the data passed. It does not if OpenSSL refuses us.
 fn handshake_with_ossl(dimpl: &mut Dtls, ossl: &mut OsslDtlsImpl) -> (DrainedOutputs, bool) {
     let mut outputs = DrainedOutputs::default();
     let mut events = VecDeque::new();
@@ -708,12 +708,14 @@ fn handshake_with_ossl(dimpl: &mut Dtls, ossl: &mut OsslDtlsImpl) -> (DrainedOut
     let mut sent = false;
     loop {
         let from_dimpl = keep(&mut outputs, drain_outputs(dimpl));
-        if !ossl.is_connected() {
-            ossl.handle_handshake(&mut events).expect("OpenSSL");
+        if !ossl.is_connected() && ossl.handle_handshake(&mut events).is_err() {
+            return (outputs, false);
         }
         let mut idle = from_dimpl.is_empty();
         for packet in from_dimpl {
-            ossl.handle_receive(&packet, &mut events).expect("OpenSSL");
+            if ossl.handle_receive(&packet, &mut events).is_err() {
+                return (outputs, false);
+            }
         }
         while let Some(packet) = ossl.poll_datagram() {
             idle = false;
@@ -860,6 +862,138 @@ fn openssl_reads_our_server_name_and_we_read_its_own() {
             assert_eq!(seen.lock().unwrap().as_deref(), Some("from.dimpl.example"));
         } else {
             assert_eq!(dimpl.server_name(), Some("from.openssl.example"));
+        }
+    }
+}
+
+/// Certificates that nobody looks at but the verifier: dimpl only reads the first.
+fn chain(own: &Identity, others: usize, size: usize) -> Vec<Vec<u8>> {
+    let mut chain = vec![own.certificate.certificate.clone()];
+    chain.extend((0..others).map(|i| vec![i as u8; size]));
+    chain
+}
+
+#[test]
+fn the_verifier_gets_the_whole_chain_in_its_order() {
+    let (client, server) = (Identity::new(), Identity::new());
+    // The first is long enough for a peer that needs several datagrams for a certificate.
+    for (others, size) in [(1, 3000), (3, 600), (31, 1)] {
+        let client_chain = chain(&client, others, size);
+        let server_chain = chain(&server, others, size + 1);
+        let end = |own: &Identity, chain: &Vec<Vec<u8>>, peer: &Identity, active| {
+            let (credentials, known) = own.credentials(&[], peer);
+            let credentials = credentials
+                .with_certificate_chain(chain.clone(), own.certificate.private_key.clone());
+            (endpoint(credentials, active), known)
+        };
+        let (mut client_end, client_known) = end(&client, &client_chain, &server, true);
+        let (mut server_end, server_known) = end(&server, &server_chain, &client, false);
+
+        let outcome = handshake(&mut client_end, &mut server_end);
+        assert!(outcome.is_connected(), "{others}: {outcome:?}");
+        assert_data_passes(&mut client_end, &mut server_end);
+        let asked = std::mem::take(&mut *client_known.asked.lock().unwrap());
+        assert_eq!(asked, [(X509, server_chain)]);
+        let asked = std::mem::take(&mut *server_known.asked.lock().unwrap());
+        assert_eq!(asked, [(X509, client_chain)]);
+        // The event has the certificate of the peer itself, as before.
+        let own = Some(server.certificate.certificate.clone());
+        assert_eq!(outcome.client.peer_cert, own);
+    }
+}
+
+/// The proof is for the first certificate, whatever else is in the chain.
+#[test]
+fn a_chain_is_only_as_good_as_the_key_of_its_first_certificate() {
+    let (us, peer, thief) = (Identity::new(), Identity::new(), Identity::new());
+    for thief_is_client in [true, false] {
+        let stolen = [
+            peer.certificate.certificate.clone(),
+            thief.certificate.certificate.clone(),
+        ];
+        let (credentials, _) = thief.credentials(&[], &us);
+        let credentials = credentials
+            .with_certificate_chain(stolen.to_vec(), thief.certificate.private_key.clone());
+        let mut thief_end = endpoint(credentials, thief_is_client);
+        let (credentials, known) = us.credentials(&[X509], &peer);
+        let mut our_end = endpoint(credentials, !thief_is_client);
+
+        let (ours, error) = if thief_is_client {
+            let outcome = handshake(&mut thief_end, &mut our_end);
+            (outcome.server, outcome.server_error)
+        } else {
+            let outcome = handshake(&mut our_end, &mut thief_end);
+            (outcome.client, outcome.client_error)
+        };
+        assert_eq!(known.asked.lock().unwrap().len(), 1);
+        assert!(!ours.connected);
+        let wrong_proof = matches!(
+            error,
+            Some(Error::CryptoError(
+                CryptoError::SignatureVerificationFailed { .. }
+            ))
+        );
+        assert!(wrong_proof, "{error:?}");
+    }
+}
+
+#[test]
+fn a_chain_that_is_too_long_to_send_ends_the_handshake() {
+    let (client, server) = (Identity::new(), Identity::new());
+    let (credentials, _) = server.credentials(&[], &client);
+    let credentials = credentials.with_certificate_chain(
+        chain(&server, 10, 2000),
+        server.certificate.private_key.clone(),
+    );
+    let mut server_end = endpoint(credentials, false);
+    let (credentials, _) = client.credentials(&[X509], &server);
+    let mut client_end = endpoint(credentials, true);
+    let outcome = handshake(&mut client_end, &mut server_end);
+    assert!(outcome.nobody_connected());
+    assert_eq!(outcome.server_error, Some(Error::TransmitQueueFull));
+}
+
+/// OpenSSL checks our chain against the authority alone, and we get its chain.
+#[test]
+fn chains_work_with_openssl_in_both_roles() {
+    let root = OsslDtlsCert::authority("root", None);
+    let between = OsslDtlsCert::authority("between", Some(&root));
+    let der = |cert: &OsslDtlsCert| cert.x509.to_der().expect("DER");
+    for active in [true, false] {
+        for with_chain in [true, false] {
+            let ours = OsslDtlsCert::signed("dimpl", &between);
+            let theirs = OsslDtlsCert::signed("openssl", &between);
+            let mut chain = vec![der(&ours), der(&between)];
+            chain.truncate(if with_chain { 2 } else { 1 });
+
+            let mut ossl = OsslDtlsImpl::new_configured(theirs.clone(), CCM_8, |ctx| {
+                let mode = openssl::ssl::SslVerifyMode::PEER
+                    | openssl::ssl::SslVerifyMode::FAIL_IF_NO_PEER_CERT;
+                ctx.set_verify_callback(mode, |ok, _ctx| ok);
+                ctx.cert_store_mut()
+                    .add_cert(root.x509.clone())
+                    .expect("root");
+                ctx.add_extra_chain_cert(between.x509.clone())
+                    .expect("between");
+            })
+            .expect("OpenSSL endpoint");
+            let known = Arc::new(Known {
+                certificates: vec![der(&theirs)],
+                ..Known::default()
+            });
+            let private_key = ours.pkey.private_key_to_pkcs8().expect("private key");
+            let credentials =
+                Credentials::new(known.clone()).with_certificate_chain(chain, private_key);
+            let mut dimpl = endpoint_with(only_ccm_8(), credentials, active);
+
+            let (outputs, passed) = handshake_with_ossl(&mut dimpl, &mut ossl);
+            // Without the certificate in between, OpenSSL does not get to the authority.
+            assert_eq!(passed, with_chain, "client {active}: {outputs:?}");
+            assert_eq!(ossl.is_connected(), with_chain);
+            let chain = vec![der(&theirs), der(&between)];
+            if with_chain {
+                assert_eq!(*known.asked.lock().unwrap(), [(X509, chain)]);
+            }
         }
     }
 }

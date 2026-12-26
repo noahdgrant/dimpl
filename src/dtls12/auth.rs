@@ -90,7 +90,7 @@ impl CertificateAuth {
         let accepted = credentials.accepted();
         let mut identities = ArrayVec::new();
         for identity in credentials.identities {
-            if identity.chain.iter().any(Vec::is_empty) {
+            if identity.chain.is_empty() || identity.chain.iter().any(Vec::is_empty) {
                 return Err(Error::CertificateError(CertificateError::NoCredentials));
             }
             identities.push(LoadedIdentity {

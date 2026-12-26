@@ -8,6 +8,7 @@ use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
 use openssl::rsa::Rsa;
+use openssl::x509::extension::BasicConstraints;
 use openssl::x509::{X509, X509Name};
 
 use super::CryptoError;
@@ -124,6 +125,48 @@ impl OsslDtlsCert {
         let x509 = x509b.build();
 
         Ok(OsslDtlsCert { pkey, x509 })
+    }
+
+    /// An authority that can sign others. `None` as `issuer` is one that signs itself.
+    pub fn authority(name: &str, issuer: Option<&OsslDtlsCert>) -> Self {
+        Self::issued(name, issuer, true).expect("create authority")
+    }
+
+    /// The certificate of an endpoint, with the signature of `issuer`.
+    pub fn signed(name: &str, issuer: &OsslDtlsCert) -> Self {
+        Self::issued(name, Some(issuer), false).expect("create certificate")
+    }
+
+    fn issued(
+        name: &str,
+        issuer: Option<&OsslDtlsCert>,
+        is_authority: bool,
+    ) -> Result<Self, CryptoError> {
+        let own = Self::self_signed(DtlsCertOptions {
+            common_name: name.into(),
+            ..DtlsCertOptions::default()
+        })?;
+        let mut builder = X509::builder()?;
+        builder.set_version(2)?;
+        builder.set_serial_number(own.x509.serial_number())?;
+        builder.set_not_before(own.x509.not_before())?;
+        builder.set_not_after(own.x509.not_after())?;
+        builder.set_pubkey(&own.pkey)?;
+        builder.set_subject_name(own.x509.subject_name())?;
+        let issuer = issuer.unwrap_or(&own);
+        builder.set_issuer_name(issuer.x509.subject_name())?;
+        let mut constraints = BasicConstraints::new();
+        constraints.critical();
+        if is_authority {
+            constraints.ca();
+        }
+        builder.append_extension(constraints.build()?)?;
+        builder.sign(&issuer.pkey, MessageDigest::sha256())?;
+        let x509 = builder.build();
+        Ok(OsslDtlsCert {
+            pkey: own.pkey,
+            x509,
+        })
     }
 
     /// Produce a (public) fingerprint of the cert.
