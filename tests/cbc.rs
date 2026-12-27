@@ -407,6 +407,40 @@ fn the_server_takes_any_other_suite_first() {
 }
 
 #[test]
+fn openssl_is_told_that_its_key_is_wrong() {
+    for encrypt_then_mac in [true, false] {
+        for (identity, key) in [(&b"stranger"[..], PSK), (b"device", b"another key of 1")] {
+            let mut server = psk_server_with(builder(&[PSK_CBC]));
+            let options = match encrypt_then_mac {
+                true => openssl::ssl::SslOptions::empty(),
+                false => NO_ENCRYPT_THEN_MAC,
+            };
+            let suites = "PSK-AES128-CBC-SHA256";
+            let client = OsslDtlsImpl::new_psk_with_options(suites, identity, key, options);
+            let mut client = client.expect("OpenSSL client");
+            let mut events = VecDeque::new();
+            client.set_active(true);
+            client.handle_handshake(&mut events).expect("start");
+            for _ in 0..3 {
+                while let Some(packet) = client.poll_datagram() {
+                    server.handle_packet(&packet).expect("no error");
+                }
+                for packet in poll(&mut server).packets {
+                    client.handle_receive(&packet, &mut events).expect("go on");
+                }
+            }
+            let later = Instant::now() + std::time::Duration::from_millis(100);
+            server.handle_timeout(later).expect("later");
+            let packets = poll(&mut server).packets;
+            assert_eq!(packets.len(), 1);
+            assert_eq!(packets[0][13..], [2, 51]);
+            assert!(client.handle_receive(&packets[0], &mut events).is_err());
+            assert!(!client.is_connected());
+        }
+    }
+}
+
+#[test]
 fn a_client_for_pre_shared_keys_cannot_have_them() {
     let only = |suites: &[Dtls12CipherSuite]| {
         Config::builder()

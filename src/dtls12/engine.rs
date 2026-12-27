@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 use core::mem;
+use core::time::Duration;
 
 use super::queue::{QueueRx, QueueTx};
 use crate::Instant;
@@ -22,6 +23,15 @@ const MAX_DEFRAGMENT_PACKETS: usize = 50;
 /// longest flight has five messages, which puts a peer at most four ahead. The
 /// rest is margin.
 const MAX_HANDSHAKE_SEQ_AHEAD: u16 = 8;
+
+/// How long a server waits before it tells a client that its Finished does not fit the pre-shared
+/// key. It is much longer than all it computes for the client, so that the alert does not tell by
+/// its time whether the identity was known: that takes the resolver another time than an unknown
+/// one. It also lets the right Finished arrive after one that somebody has forged.
+const DECRYPT_ERROR_DELAY: Duration = Duration::from_millis(100);
+
+/// Of RFC 5246, section 7.2.
+const DECRYPT_ERROR: u8 = 51;
 
 // Using debug_ignore_primary since CryptoContext doesn't implement Debug
 pub struct Engine {
@@ -121,6 +131,10 @@ pub struct Engine {
 
     /// Alerts of the peer that the application has not taken.
     alerts: AlertQueue,
+
+    /// When to send `decrypt_error` to a client with a pre-shared key. Unarmed
+    /// once a Finished could not be decrypted, and armed when polled for output.
+    decrypt_error_timeout: Timeout,
 }
 
 #[derive(Debug)]
@@ -172,6 +186,7 @@ impl Engine {
             close_notify_received: false,
             close_notify_reported: false,
             alerts: AlertQueue::default(),
+            decrypt_error_timeout: Timeout::Disabled,
         }
     }
 
@@ -512,8 +527,33 @@ impl Engine {
             self.flight_resend("flight timeout")?;
             self.flight_dupe_timeout = Timeout::Unarmed;
         }
+        if let Timeout::Armed(deadline) = self.decrypt_error_timeout
+            && now >= deadline
+        {
+            self.send_decrypt_error()?;
+        }
 
         Ok(())
+    }
+
+    /// Tell a client that its Finished does not fit the pre-shared key: RFC 7925, section 6, and RFC
+    /// 4279, section 2. It is the same for an identity that nobody knows and for a wrong key.
+    ///
+    /// The handshake does not end by this, as anyone can have forged that Finished (RFC 6347, section
+    /// 4.1.2.7). If the client sends another wrong one it is told again (section 4.2.7).
+    fn send_decrypt_error(&mut self) -> Result<(), Error> {
+        self.decrypt_error_timeout = Timeout::Disabled;
+        // The client has answered our flight, so there is no use in sending that again.
+        self.timers.stop_flight();
+        self.flight_clear_resends();
+        match self.create_record(ContentType::Alert, 0, false, |body| {
+            body.push(2); // fatal
+            body.push(DECRYPT_ERROR);
+        }) {
+            // Like one that is lost.
+            Err(Error::TransmitQueueFull) => Ok(()),
+            result => result,
+        }
     }
 
     pub fn poll_output<'a>(&mut self, buf: &'a mut [u8], now: Instant) -> Output<'a> {
@@ -544,6 +584,10 @@ impl Engine {
         if self.close_notify_received && !self.close_notify_reported {
             self.close_notify_reported = true;
             return Output::CloseNotify;
+        }
+
+        if self.decrypt_error_timeout == Timeout::Unarmed {
+            self.decrypt_error_timeout = Timeout::Armed(deadline(now, DECRYPT_ERROR_DELAY));
         }
 
         let next_timeout = self.poll_timeout(now);
@@ -616,11 +660,15 @@ impl Engine {
     }
 
     fn poll_timeout(&self, now: Instant) -> Instant {
-        let timeout = self.timers.poll_timeout(now);
-        match self.flight_dupe_timeout {
-            Timeout::Armed(deadline) => timeout.min(deadline),
-            _ => timeout,
-        }
+        [self.flight_dupe_timeout, self.decrypt_error_timeout]
+            .into_iter()
+            .fold(
+                self.timers.poll_timeout(now),
+                |timeout, other| match other {
+                    Timeout::Armed(deadline) => timeout.min(deadline),
+                    _ => timeout,
+                },
+            )
     }
 
     pub fn flight_begin(&mut self, flight_no: u8) {
@@ -628,6 +676,8 @@ impl Engine {
         self.timers.begin_flight(&mut self.rng);
         self.flight_clear_resends();
         self.flight_dupe_timeout = Timeout::Disabled;
+        // A server only gets to its next flight with the right Finished.
+        self.decrypt_error_timeout = Timeout::Disabled;
     }
 
     pub fn flight_stop_resend_timers(&mut self) {
@@ -1165,6 +1215,7 @@ impl Engine {
         self.queue_tx.clear();
         self.flight_saved_records.clear();
         self.flight_dupe_timeout = Timeout::Disabled;
+        self.decrypt_error_timeout = Timeout::Disabled;
         self.timers.stop();
     }
 
@@ -1557,6 +1608,19 @@ impl RecordHandler for Engine {
         if content_type == ContentType::ApplicationData {
             self.peer_handshake_confirmed = true;
             self.flight_dupe_timeout = Timeout::Disabled;
+        }
+    }
+
+    fn note_undecryptable_record(&mut self, content_type: ContentType) {
+        // Until the client has proved that it has the key, this is what a Finished with another key
+        // looks like. Data can be of the session that the client had before.
+        if content_type == ContentType::Handshake
+            && !self.is_client
+            && !self.release_app_data
+            && self.decrypt_error_timeout == Timeout::Disabled
+            && self.cipher_suite.is_some_and(|suite| suite.is_psk())
+        {
+            self.decrypt_error_timeout = Timeout::Unarmed;
         }
     }
 

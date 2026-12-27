@@ -26,6 +26,10 @@ pub trait PskResolver: Send + Sync + UnwindSafe + RefUnwindSafe {
     /// Look up a pre-shared key by the peer's identity.
     ///
     /// Returns the shared secret bytes, or `None` if the identity is unknown.
+    ///
+    /// The client of a server is not told which it was: 100 ms after a Finished that does not fit
+    /// it gets the alert `decrypt_error`, as with a wrong key. A server that takes longer than that
+    /// to look up only one of the two still tells them apart.
     fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>>;
 }
 

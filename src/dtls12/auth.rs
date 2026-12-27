@@ -20,6 +20,7 @@ use crate::{CertificateError, Config, ConfigError, CryptoError, DtlsCertificate,
 /// Alerts of RFC 5246, section 7.2.
 const BAD_CERTIFICATE: u8 = 42;
 const UNSUPPORTED_CERTIFICATE: u8 = 43;
+const HANDSHAKE_FAILURE: u8 = 40;
 const ILLEGAL_PARAMETER: u8 = 47;
 const DECRYPT_ERROR: u8 = 51;
 const UNSUPPORTED_EXTENSION: u8 = 110;
@@ -59,8 +60,8 @@ pub struct Refusal {
 }
 
 /// The alert for a peer whose proof of its private key is not one.
-pub fn proof_alert(error: &CryptoError) -> u8 {
-    match error {
+pub fn proof_alert(error: &CryptoError, has_raw_public_key: bool) -> u8 {
+    let alert = match error {
         // The certificate or public key of the peer is damaged.
         CryptoError::CertificateParseFailed
         | CryptoError::InvalidSubjectPublicKey
@@ -78,6 +79,20 @@ pub fn proof_alert(error: &CryptoError) -> u8 {
         | CryptoError::UnsupportedSignatureVerification { .. } => ILLEGAL_PARAMETER,
         // RFC 5246, section 7.2.2: it was not possible to verify a signature.
         _ => DECRYPT_ERROR,
+    };
+    match has_raw_public_key {
+        true => raw_public_key_alert(alert),
+        false => alert,
+    }
+}
+
+/// The alert for a peer with a raw public key, in place of this one. Those about certificates must
+/// not be used with these keys (RFC 7925, section 6).
+fn raw_public_key_alert(alert: u8) -> u8 {
+    match alert {
+        // From bad_certificate to certificate_unknown, unknown_ca and access_denied.
+        42..=46 | 48 | 49 => HANDSHAKE_FAILURE,
+        alert => alert,
     }
 }
 
@@ -274,7 +289,10 @@ impl CertificateAuth {
             (_, Some(CertificateType::RawPublicKey), _) => Err(PeerRejected::BadCertificate),
         };
         verified.map_err(|rejected| Refusal {
-            alert: rejected.alert(),
+            alert: match self.peer_type {
+                Some(CertificateType::RawPublicKey) => raw_public_key_alert(rejected.alert()),
+                _ => rejected.alert(),
+            },
             error: CertificateError::PeerRejected(rejected),
         })
     }

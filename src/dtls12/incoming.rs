@@ -347,6 +347,7 @@ impl Record {
             Err(e) => {
                 trace!("Discarding record: decrypt failed: {}", e);
                 *decrypt_failures += 1;
+                decrypt.note_undecryptable_record(content_type);
                 return Ok(None);
             }
         };
@@ -487,6 +488,10 @@ pub trait RecordHandler {
     /// Lets the handler react to a confirmed-genuine record (e.g. note that the
     /// peer is past its handshake). The default does nothing.
     fn note_decrypted_record(&mut self, _content_type: ContentType) {}
+
+    /// Called once a record could not be decrypted, before it is dropped. Anyone can have sent it.
+    /// The default does nothing.
+    fn note_undecryptable_record(&mut self, _content_type: ContentType) {}
 }
 
 fn parse_handshakes(mut input: &[u8], mut base_offset: usize) -> Vec<HandshakeFragment> {

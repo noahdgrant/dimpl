@@ -2,10 +2,10 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dimpl::crypto::{Dtls12CipherSuite, NamedGroup};
-use dimpl::{Config, Dtls, Error, PskResolver};
+use dimpl::{Config, Dtls, Error, PskResolver, SecurityError};
 
 use crate::common::{deliver_packets, drain_outputs};
 use crate::ossl_helper::{DtlsEvent, OsslDtlsImpl};
@@ -237,121 +237,160 @@ fn application_data_roundtrip(suite: Dtls12CipherSuite) {
     );
 }
 
-#[test]
-fn psk_invalid_identity_times_out() {
-    let _ = env_logger::try_init();
+/// The server waits this long before it refuses a client.
+const REFUSAL_DELAY: Duration = Duration::from_millis(100);
+/// A fatal decrypt_error.
+const DECRYPT_ERROR: [u8; 2] = [2, 51];
 
-    struct FailingResolver;
-    impl PskResolver for FailingResolver {
-        fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
-            None
-        }
-    }
-
-    struct PassingResolver;
-    impl PskResolver for PassingResolver {
-        fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
-            Some(vec![0u8; 32])
-        }
-    }
-
-    let server_config = dimpl::Config::builder()
-        .with_psk_server(None, Arc::new(FailingResolver))
+/// A server that knows only [`PSK_IDENTITY`], and a client with these credentials.
+fn endpoints(suite: Dtls12CipherSuite, identity: &[u8], key: &[u8], now: Instant) -> (Dtls, Dtls) {
+    let resolver = Arc::new(FixedPsk {
+        identity: identity.to_vec(),
+        key: key.to_vec(),
+    });
+    let client = Config::builder()
+        .with_crypto_provider(psk_provider(suite))
+        .with_psk_client(identity.to_vec(), resolver)
         .build()
-        .expect("server config should build");
-    let server = Dtls::new_12_psk(Arc::new(server_config), Instant::now());
-
-    let client_config = dimpl::Config::builder()
-        .with_psk_client(b"test_identity".to_vec(), Arc::new(PassingResolver))
-        .build()
-        .expect("client config should build");
-    let mut client = Dtls::new_12_psk(Arc::new(client_config), Instant::now());
+        .expect("build PSK client config");
+    let (_, server) = psk_configs_for_suite(suite);
+    let mut client = Dtls::new_12_psk(Arc::new(client), now);
     client.set_active(true);
-
-    assert_psk_timeout(client, server);
+    let mut server = Dtls::new_12_psk(server, now);
+    client.handle_timeout(now).unwrap();
+    server.handle_timeout(now).unwrap();
+    (client, server)
 }
 
-fn assert_psk_timeout(mut client: Dtls, mut server: Dtls) {
-    let mut now = Instant::now();
-    let mut saw_finished = false;
-    server.handle_timeout(now).expect("initialize server");
-    assert!(drain_outputs(&mut server).packets.is_empty());
-    for _ in 0..60 {
-        match client.handle_timeout(now) {
-            Err(Error::Timeout(_)) => {
-                assert!(saw_finished, "client must reach the protected Finished");
-                return;
-            }
-            result => result.expect("client timer"),
-        }
-        let mut outgoing = drain_outputs(&mut client);
-        assert!(!outgoing.connected);
-        let mut packets = VecDeque::from(outgoing.packets);
-        while let Some(packet) = packets.pop_front() {
-            saw_finished |= crate::common::parse_records(&packet)
-                .iter()
-                .any(|r| r.ctype == 22 && r.epoch == 1);
-            server
-                .handle_packet(&packet)
-                .expect("discard invalid Finished");
-            let reply = drain_outputs(&mut server);
-            assert!(!reply.connected);
-            for packet in reply.packets {
-                client.handle_packet(&packet).expect("server flight");
-                let next = drain_outputs(&mut client);
-                assert!(!next.connected);
-                outgoing.timeout = next.timeout;
-                packets.extend(next.packets);
-            }
-        }
-        now = outgoing.timeout.expect("client timer");
+/// The datagram with which the handshake of the client would be done, which the server has not got.
+fn last_flight(client: &mut Dtls, server: &mut Dtls) -> Vec<u8> {
+    for _ in 0..2 {
+        deliver_packets(&drain_outputs(client).packets, server);
+        deliver_packets(&drain_outputs(server).packets, client);
     }
-    panic!("expected handshake timeout");
+    let packets = drain_outputs(client).packets;
+    let [packet] = &packets[..] else {
+        panic!("{} datagrams", packets.len());
+    };
+    packet.clone()
+}
+
+/// The same flight before its Finished, which is encrypted, and that by itself.
+fn split_finished(flight: &[u8]) -> (&[u8], &[u8]) {
+    let mut at = 0;
+    while flight[at + 3..at + 5] == [0, 0] {
+        at += 13 + usize::from(u16::from_be_bytes([flight[at + 11], flight[at + 12]]));
+    }
+    assert_eq!(flight[at], 22);
+    flight.split_at(at)
+}
+
+/// What the alerts are, of datagrams that have one each, not encrypted, and nothing else.
+fn alerts(packets: &[Vec<u8>]) -> Vec<[u8; 2]> {
+    let packets = packets.iter();
+    packets
+        .map(|packet| {
+            assert_eq!(packet[..5], [21, 0xfe, 0xfd, 0, 0]);
+            assert_eq!(packet.len(), 15);
+            [packet[13], packet[14]]
+        })
+        .collect()
 }
 
 #[test]
-fn psk_mismatched_keys_time_out() {
+fn an_unknown_identity_and_a_wrong_key_get_the_same_alert_at_the_same_time() {
     for suite in PSK_SUITES {
-        mismatched_keys_time_out(suite);
+        for (identity, key) in [
+            (&b"stranger"[..], PSK_KEY),
+            (PSK_IDENTITY, &b"another key of 1"[..]),
+        ] {
+            let start = Instant::now();
+            let (mut client, mut server) = endpoints(suite, identity, key, start);
+            let flight = last_flight(&mut client, &mut server);
+            server.handle_packet(&flight).unwrap();
+            let output = drain_outputs(&mut server);
+            assert!(!output.connected && output.packets.is_empty());
+            let due = start + REFUSAL_DELAY;
+            assert_eq!(output.timeout, Some(due));
+            server
+                .handle_timeout(due - Duration::from_nanos(1))
+                .unwrap();
+            assert!(drain_outputs(&mut server).packets.is_empty());
+            server.handle_timeout(due).unwrap();
+            let output = drain_outputs(&mut server);
+            assert_eq!(alerts(&output.packets), [DECRYPT_ERROR]);
+            let refused = SecurityError::FatalAlert { description: 51 };
+            let result = client.handle_packet(&output.packets[0]);
+            assert_eq!(result, Err(Error::SecurityError(refused)));
+
+            // Once for each time that the client tries, and nothing else until the time is over
+            let mut now = due;
+            for _ in 0..3 {
+                now += Duration::from_secs(1);
+                server.handle_timeout(now).unwrap();
+                assert!(drain_outputs(&mut server).packets.is_empty());
+                server.handle_packet(&flight).unwrap();
+                server.handle_packet(&flight).unwrap();
+                assert!(drain_outputs(&mut server).packets.is_empty());
+                now += REFUSAL_DELAY;
+                server.handle_timeout(now).unwrap();
+                let told = alerts(&drain_outputs(&mut server).packets);
+                assert_eq!(told, [DECRYPT_ERROR]);
+            }
+            let end = drain_outputs(&mut server).timeout.unwrap();
+            assert!(end > now + Duration::from_secs(10));
+            assert!(matches!(server.handle_timeout(end), Err(Error::Timeout(_))));
+        }
     }
 }
 
-fn mismatched_keys_time_out(suite: Dtls12CipherSuite) {
-    // Both resolvers return Some, so server.psk_valid stays Some(true) and
-    // the defense-in-depth flag check is bypassed — any failure here must
-    // come from the Finished MAC mismatch itself. Exercises the primary
-    // cryptographic guarantee independently of the flag.
-    let _ = env_logger::try_init();
+#[test]
+fn a_forged_finished_does_not_keep_the_right_one_out() {
+    for suite in PSK_SUITES {
+        // The right one is there before the server says anything, or after that
+        for wait in [REFUSAL_DELAY / 2, REFUSAL_DELAY * 2] {
+            let start = Instant::now();
+            let (mut client, mut server) = endpoints(suite, PSK_IDENTITY, PSK_KEY, start);
+            let flight = last_flight(&mut client, &mut server);
+            let (plain, finished) = split_finished(&flight);
+            let mut forged = finished.to_vec();
+            *forged.last_mut().unwrap() ^= 1;
+            server.handle_packet(plain).unwrap();
+            server.handle_packet(&forged).unwrap();
+            assert!(drain_outputs(&mut server).packets.is_empty());
+            server.handle_timeout(start + wait).unwrap();
+            let told = alerts(&drain_outputs(&mut server).packets);
+            assert_eq!(told.is_empty(), wait < REFUSAL_DELAY);
 
-    struct ZeroKey;
-    impl PskResolver for ZeroKey {
-        fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
-            Some(vec![0u8; 32])
+            server.handle_packet(finished).unwrap();
+            let output = drain_outputs(&mut server);
+            assert!(output.connected);
+            deliver_packets(&output.packets, &mut client);
+            assert!(drain_outputs(&mut client).connected);
+            // Nothing comes later
+            server
+                .handle_timeout(start + Duration::from_secs(5))
+                .unwrap();
+            assert!(drain_outputs(&mut server).packets.is_empty());
         }
     }
-    struct OneKey;
-    impl PskResolver for OneKey {
-        fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
-            Some(vec![0xAA; 32])
-        }
+}
+
+#[test]
+fn data_of_another_session_is_no_wrong_finished() {
+    for suite in PSK_SUITES {
+        let start = Instant::now();
+        let (mut client, mut server) = endpoints(suite, PSK_IDENTITY, PSK_KEY, start);
+        let flight = last_flight(&mut client, &mut server);
+        let (plain, finished) = split_finished(&flight);
+        server.handle_packet(plain).unwrap();
+        let mut data = finished.to_vec();
+        data[0] = 23;
+        server.handle_packet(&data).unwrap();
+        drain_outputs(&mut server);
+        server.handle_timeout(start + REFUSAL_DELAY).unwrap();
+        assert!(drain_outputs(&mut server).packets.is_empty());
     }
-
-    let server_config = dimpl::Config::builder()
-        .with_crypto_provider(psk_provider(suite))
-        .with_psk_server(None, Arc::new(ZeroKey))
-        .build()
-        .expect("server config should build");
-    let server = Dtls::new_12_psk(Arc::new(server_config), Instant::now());
-
-    let client_config = dimpl::Config::builder()
-        .with_crypto_provider(psk_provider(suite))
-        .with_psk_client(b"test_identity".to_vec(), Arc::new(OneKey))
-        .build()
-        .expect("client config should build");
-    let mut client = Dtls::new_12_psk(Arc::new(client_config), Instant::now());
-    client.set_active(true);
-
-    assert_psk_timeout(client, server);
 }
 
 #[test]

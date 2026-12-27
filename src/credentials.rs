@@ -111,8 +111,9 @@ pub trait PeerVerifier: Send + Sync + UnwindSafe + RefUnwindSafe {
     }
 }
 
-/// Why a peer is not trusted. It is told so with the alert of the same name, of RFC 5246,
-/// section 7.2.2.
+/// Why a peer is not trusted. One with a certificate is told so with the alert of the same name, of
+/// RFC 5246, section 7.2.2. One with a raw public key gets `handshake_failure`, as those alerts are
+/// only for certificates (RFC 7925, section 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PeerRejected {
@@ -234,7 +235,7 @@ impl CertificateType {
 }
 
 impl PeerRejected {
-    /// The description of the alert, of RFC 5246, section 7.2.
+    /// The description of the alert for a certificate, of RFC 5246, section 7.2.
     pub(crate) const fn alert(self) -> u8 {
         match self {
             PeerRejected::BadCertificate => 42,

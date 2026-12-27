@@ -1061,7 +1061,8 @@ impl State {
             &server.client_certificates[0],
         );
         if let Err(error) = verified {
-            return refuse(server, proof_alert(&error), error);
+            let is_raw = server.engine.crypto_context().peer_has_raw_public_key();
+            return refuse(server, proof_alert(&error, is_raw), error);
         }
 
         debug!("Client CertificateVerify verified successfully");

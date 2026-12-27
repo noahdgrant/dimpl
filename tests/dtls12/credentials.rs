@@ -326,7 +326,7 @@ impl PeerVerifier for Silent {}
 fn a_verifier_that_says_nothing_trusts_nobody() {
     let (client, server) = (Identity::new(), Identity::new());
     for (certificate_type, reason, description) in [
-        (RawPublicKey, PeerRejected::CertificateUnknown, 46),
+        (RawPublicKey, PeerRejected::CertificateUnknown, 40),
         (X509, PeerRejected::UnknownCa, 48),
     ] {
         let types = [certificate_type];
@@ -735,7 +735,8 @@ fn a_public_key_that_is_not_one_is_refused() {
         assert!(outcome.nobody_connected(), "{outcome:?}");
         let error = Error::CryptoError(CryptoError::InvalidSubjectPublicKey);
         assert_eq!(outcome.client_error, Some(error));
-        assert_eq!(outcome.server_error, alert(42));
+        // Not bad_certificate, which is only for certificates (RFC 7925, section 6)
+        assert_eq!(outcome.server_error, alert(40));
     }
 }
 

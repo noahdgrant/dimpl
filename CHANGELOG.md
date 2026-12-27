@@ -1,5 +1,8 @@
 # Unreleased
 
+  * DTLS 1.2: a server tells a client with a wrong pre-shared key, or an unknown identity, with the alert
+    decrypt_error (RFC 7925). The handshake goes on until its time is over, as the Finished may be forged
+  * DTLS 1.2: a raw public key is refused with handshake_failure in place of the alerts about certificates (RFC 7925)
   * New `ConfigBuilder::with_psk_server_name`: Server Name Indication for a client with only pre-shared keys
   * New `Dtls::poll_alert` and `PskClient::poll_alert`: each alert of the peer, also those that end nothing, and
     whether it was protected

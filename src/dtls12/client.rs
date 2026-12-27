@@ -766,11 +766,13 @@ impl State {
             crate::InvalidStateError::NoCipherSuiteSelected,
         ))?;
 
+        let is_raw = client.engine.crypto_context().peer_has_raw_public_key();
+
         // Ensure the server's (hash, signature) pair was offered by the client
         let offered = SignatureAndHashAlgorithm::supported().contains(&signature_algorithm);
         if !offered {
             let error = crate::CryptoError::SignatureAlgorithmNotOfferedByClient;
-            return refuse(client, proof_alert(&error), error);
+            return refuse(client, proof_alert(&error, is_raw), error);
         }
 
         // Ensure the signature algorithm is compatible with the cipher suite
@@ -781,7 +783,7 @@ impl State {
                 expected: expected_sig,
                 actual: signature_algorithm.signature,
             };
-            return refuse(client, proof_alert(&error), error);
+            return refuse(client, proof_alert(&error, is_raw), error);
         }
 
         // unwrap: is ok because we verify the order of the flight
@@ -800,7 +802,7 @@ impl State {
             cert_der,
         );
         if let Err(error) = verified {
-            return refuse(client, proof_alert(&error), error);
+            return refuse(client, proof_alert(&error, is_raw), error);
         }
 
         trace!(
