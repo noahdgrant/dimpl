@@ -81,7 +81,8 @@ it only ends as connected if the verifier trusts the peer, and the peer proved t
 private key. The default verifier methods trust nobody.
 
 A client can say which server it wants, by its DNS name (Server Name Indication, [RFC 6066]):
-`Credentials::with_server_name`. The server gets it from `Dtls::server_name`.
+`Credentials::with_server_name`, or `ConfigBuilder::with_psk_server_name` with only pre-shared keys.
+The server gets it from `Dtls::server_name`.
 
 A certificate can come with those that lead to an authority: `Credentials::with_certificate_chain`.
 The `PeerVerifier` gets the whole chain of the peer. dimpl does not check that it leads anywhere.

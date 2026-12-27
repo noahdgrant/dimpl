@@ -949,6 +949,24 @@ fn the_server_learns_the_name_that_the_client_asks_for() {
     }
 }
 
+/// The name for a client with only pre-shared keys is not that of one with credentials.
+#[test]
+fn a_client_with_credentials_asks_for_the_name_in_those() {
+    let (us, peer) = (Identity::new(), Identity::new());
+    for name in [None, Some("leshan.example.org")] {
+        let (mut credentials, _) = us.credentials(&[RawPublicKey], &peer);
+        if let Some(name) = name {
+            credentials = credentials.with_server_name(name);
+        }
+        let builder = only_ccm_8().with_psk_server_name("not.sent");
+        let mut client = endpoint_with(builder, credentials, true);
+        let (credentials, _) = peer.credentials(&[RawPublicKey], &us);
+        let mut server = endpoint(credentials, false);
+        assert!(handshake(&mut client, &mut server).is_connected());
+        assert_eq!(server.server_name(), name);
+    }
+}
+
 #[test]
 fn a_malformed_server_name_ends_the_handshake() {
     let (us, peer) = (Identity::new(), Identity::new());

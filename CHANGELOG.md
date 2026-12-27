@@ -1,5 +1,6 @@
 # Unreleased
 
+  * New `ConfigBuilder::with_psk_server_name`: Server Name Indication for a client with only pre-shared keys
   * New `Dtls::poll_alert` and `PskClient::poll_alert`: each alert of the peer, also those that end nothing, and
     whether it was protected
   * New `cbc` feature: `ECDHE_ECDSA_AES128_CBC_SHA256` and `PSK_AES128_CBC_SHA256` for DTLS 1.2 servers whose config

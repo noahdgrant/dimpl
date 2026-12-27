@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dimpl::crypto::Dtls12CipherSuite;
-use dimpl::{Config, ConfigBuilder, Dtls, Error, Output, PskClient, PskResolver, SecurityError};
+use dimpl::{Config, ConfigBuilder, ConfigError, Dtls, Error, Output};
+use dimpl::{PskClient, PskResolver, SecurityError};
 
 const IDENTITY: &[u8] = b"my-device";
 const KEY: &[u8] = b"0123456789abcdef";
@@ -137,6 +138,50 @@ fn needs_an_identity() {
         .build()
         .expect("server config");
     let _ = PskClient::new(Arc::new(config), Instant::now());
+}
+
+#[test]
+fn the_server_learns_the_name_that_the_client_asks_for() {
+    let label = "a".repeat(63);
+    let longest = format!("{label}.{label}.{label}.{}", "a".repeat(61));
+    let mut without = 0;
+    for name in [None, Some("lwm2m.example.org"), Some(&longest)] {
+        let now = Instant::now();
+        let config = || match name {
+            Some(name) => config().with_psk_server_name(name),
+            None => config(),
+        };
+        let (mut client, mut server) = endpoints(config, now);
+        let (mut client_out, mut server_out) = (Observed::default(), Observed::default());
+        client.handle_timeout(now).expect("start client");
+        server.handle_timeout(now).expect("start server");
+        assert_eq!(server.server_name(), None);
+
+        // The extension has 9 bytes beside the name.
+        client_out.drain_client(&mut client);
+        assert_eq!(client_out.packets.len(), 1);
+        let length = client_out.packets[0].len();
+        match name {
+            Some(name) => assert_eq!(length, without + 9 + name.len()),
+            None => without = length,
+        }
+
+        exchange(&mut client, &mut server, &mut client_out, &mut server_out);
+        assert!(client_out.connected && server_out.connected);
+        assert_eq!(server.server_name(), name);
+    }
+}
+
+#[test]
+fn a_name_that_cannot_be_sent_is_refused_at_once() {
+    for name in ["", "192.0.2.1", "2001:db8::1", "example.org.", "two words"] {
+        let config = config()
+            .with_psk_client(IDENTITY.to_vec(), Arc::new(OneKey))
+            .with_psk_server_name(name)
+            .build();
+        let expected = ConfigError::InvalidServerName.into();
+        assert_eq!(config.err(), Some(expected), "{name}");
+    }
 }
 
 /// Xorshift, so that each seed is always the same network.

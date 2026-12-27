@@ -28,6 +28,7 @@ use crate::dtls12::Server;
 use crate::dtls12::auth::{CertificateAuth, proof_alert};
 use crate::dtls12::context::AuthMode;
 use crate::dtls12::engine::Engine;
+use crate::dtls12::message::serialize_host_name;
 use crate::dtls12::message::{Body, CipherSuiteVec, ClientHello, ClientKeyExchange};
 use crate::dtls12::message::{ClientEcdhePskKeys, ClientPskKeys, ServerKeyExchangeParams};
 use crate::dtls12::message::{CompressionMethod, ContentType, Cookie, CurveType};
@@ -1425,7 +1426,14 @@ fn handshake_create_client_hello(
     compression_methods.push(CompressionMethod::Null);
 
     let auth = engine.crypto_context().certificate_auth();
-    let extra = auth.map_or(&[][..], |auth| auth.client_hello_extensions());
+    let psk_server_name = engine
+        .config()
+        .psk_server_name()
+        .map(|name| (ExtensionType::ServerName, serialize_host_name(name)));
+    let extra = match auth {
+        Some(auth) => auth.client_hello_extensions(),
+        None => psk_server_name.as_slice(),
+    };
 
     // Create ClientHello with all required extensions
     let client_hello = ClientHello::new(

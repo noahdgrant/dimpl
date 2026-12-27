@@ -86,6 +86,42 @@ fn dtls12_psk_self_handshake() {
     }
 }
 
+#[test]
+fn dtls12_psk_server_learns_the_name_that_the_client_asks_for() {
+    for suite in PSK_SUITES {
+        let resolver = Arc::new(FixedPsk {
+            identity: PSK_IDENTITY.to_vec(),
+            key: PSK_KEY.to_vec(),
+        });
+        let client = Config::builder()
+            .with_crypto_provider(psk_provider(suite))
+            .with_psk_client(PSK_IDENTITY.to_vec(), resolver)
+            .with_psk_server_name("leshan.example.org")
+            .build()
+            .expect("build PSK client config");
+        let (_, server) = psk_configs_for_suite(suite);
+        let now = Instant::now();
+        let mut client = Dtls::new_12_psk(Arc::new(client), now);
+        client.set_active(true);
+        let mut server = Dtls::new_12_psk(server, now);
+
+        let (mut client_connected, mut server_connected) = (false, false);
+        for _ in 0..10 {
+            client.handle_timeout(now).unwrap();
+            server.handle_timeout(now).unwrap();
+            let client_out = drain_outputs(&mut client);
+            client_connected |= client_out.connected;
+            deliver_packets(&client_out.packets, &mut server);
+            let server_out = drain_outputs(&mut server);
+            server_connected |= server_out.connected;
+            deliver_packets(&server_out.packets, &mut client);
+        }
+        assert!(client_connected && server_connected, "{suite:?}");
+        assert_eq!(server.server_name(), Some("leshan.example.org"));
+        assert_eq!(client.server_name(), None);
+    }
+}
+
 fn self_handshake(suite: Dtls12CipherSuite) {
     let _ = env_logger::try_init();
 

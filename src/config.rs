@@ -1,3 +1,4 @@
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use core::panic::{RefUnwindSafe, UnwindSafe};
@@ -5,7 +6,7 @@ use core::time::Duration;
 
 use crate::crypto::{CryptoProvider, SupportedDtls12CipherSuite};
 use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
-use crate::dtls12::message::Dtls12CipherSuite;
+use crate::dtls12::message::{Dtls12CipherSuite, is_host_name};
 use crate::sync::Arc;
 use crate::types::{Dtls13CipherSuite, NamedGroup};
 use crate::{ConfigError, Error, SecurityError, SrtpProfile};
@@ -104,6 +105,7 @@ pub struct Config {
     kx_groups: Vec<&'static dyn SupportedKxGroup>,
     srtp_profiles: Option<Vec<SrtpProfile>>,
     psk: Option<Psk>,
+    psk_server_name: Option<String>,
 }
 
 impl Config {
@@ -127,6 +129,7 @@ impl Config {
             kx_groups: None,
             srtp_profiles: None,
             psk: None,
+            psk_server_name: None,
         }
     }
 
@@ -248,6 +251,13 @@ impl Config {
             Some(Psk::Client { identity, .. }) => Some(identity),
             _ => None,
         }
+    }
+
+    /// The name of the server that a client with only pre-shared keys asks for, if it has one.
+    ///
+    /// See [`ConfigBuilder::with_psk_server_name`].
+    pub fn psk_server_name(&self) -> Option<&str> {
+        self.psk_server_name.as_deref()
     }
 
     /// PSK identity hint for the server to send during handshake.
@@ -394,6 +404,7 @@ pub struct ConfigBuilder {
     kx_groups: Option<Vec<NamedGroup>>,
     srtp_profiles: Option<Vec<SrtpProfile>>,
     psk: Option<Psk>,
+    psk_server_name: Option<String>,
 }
 
 impl ConfigBuilder {
@@ -678,6 +689,23 @@ impl ConfigBuilder {
         self
     }
 
+    /// The DNS name of the server that a client with only pre-shared keys wants, which it tells the
+    /// server at the start of the handshake (RFC 6066, section 3).
+    ///
+    /// It goes with [`with_psk_client`](Self::with_psk_client), for
+    /// [`Dtls::new_12_psk`](crate::Dtls::new_12_psk) and [`PskClient`](crate::PskClient). A client
+    /// with [`Credentials`](crate::Credentials) has its name in those, and a server ignores this.
+    ///
+    /// It is a full name, without a dot at its end. An IP address is not allowed, and one with
+    /// characters outside ASCII is written in its form that starts with `xn--`. With any other
+    /// name, [`build`](Self::build) fails.
+    ///
+    /// Anybody on the way can read it.
+    pub fn with_psk_server_name(mut self, name: impl Into<String>) -> Self {
+        self.psk_server_name = Some(name.into());
+        self
+    }
+
     /// Configure PSK for a server endpoint.
     ///
     /// The optional `hint` is sent to the client in ServerKeyExchange.
@@ -714,6 +742,12 @@ impl ConfigBuilder {
             if has_duplicates {
                 return Err(ConfigError::InvalidSrtpProfiles.into());
             }
+        }
+
+        if let Some(name) = &self.psk_server_name
+            && !is_host_name(name)
+        {
+            return Err(ConfigError::InvalidServerName.into());
         }
 
         let crypto_provider = self
@@ -839,6 +873,7 @@ impl ConfigBuilder {
             kx_groups,
             srtp_profiles: self.srtp_profiles,
             psk: self.psk,
+            psk_server_name: self.psk_server_name,
         })
     }
 }
@@ -891,6 +926,7 @@ impl fmt::Debug for Config {
             .field("kx_groups", &self.kx_groups)
             .field("srtp_profiles", &self.srtp_profiles)
             .field("psk", &self.psk)
+            .field("psk_server_name", &self.psk_server_name)
             .finish()
     }
 }
@@ -918,6 +954,7 @@ impl fmt::Debug for ConfigBuilder {
             .field("kx_groups", &self.kx_groups)
             .field("srtp_profiles", &self.srtp_profiles)
             .field("psk", &self.psk)
+            .field("psk_server_name", &self.psk_server_name)
             .finish()
     }
 }
