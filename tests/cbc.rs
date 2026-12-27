@@ -1,9 +1,9 @@
-//! The DTLS 1.2 suites with AES-128-CBC and HMAC-SHA256, which only a server has, and only if its
-//! config names them.
+//! The DTLS 1.2 suites with AES-128-CBC and HMAC-SHA256, which an endpoint only has if its config
+//! names them.
 
 #![cfg(all(feature = "cbc", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
 
-mod cbc_client;
+mod cbc_peer;
 #[path = "ossl/mod.rs"]
 mod ossl_helper;
 
@@ -11,10 +11,13 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cbc_client::{ALERT, APPLICATION_DATA, HANDSHAKE, HEADER_LEN, IV_LEN, MAC_LEN, Offer};
-use cbc_client::{PSK_AES128_CBC_SHA256, Polled, Protection, Session, connect, poll, records};
+use cbc_peer::{ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE};
+use cbc_peer::{HEADER_LEN, IV_LEN, MAC_LEN, Offer};
+use cbc_peer::{PSK_AES128_CBC_SHA256, Polled, Protection, Session};
+use cbc_peer::{accept, begin_to_accept, connect, poll, read_client_hello, records};
 use dimpl::crypto::Dtls12CipherSuite;
-use dimpl::{Config, ConfigBuilder, ConfigError, Dtls, Error, PskClient, PskResolver};
+use dimpl::{Config, ConfigBuilder, ConfigError, Dtls, Error, Output, PskClient, PskResolver};
+use openssl::ssl::SslOptions;
 use ossl_helper::{DtlsEvent, NO_ENCRYPT_THEN_MAC, OsslDtlsImpl};
 
 const PSK: &[u8] = b"0123456789abcdef";
@@ -40,6 +43,18 @@ fn psk_server_with(builder: ConfigBuilder) -> Dtls {
     server
 }
 
+fn psk_client_with(builder: ConfigBuilder) -> Dtls {
+    psk_client_at(Instant::now(), builder)
+}
+
+fn psk_client_at(now: Instant, builder: ConfigBuilder) -> Dtls {
+    let builder = builder.with_psk_client(b"device".to_vec(), Arc::new(OnePsk));
+    let mut client = Dtls::new_12_psk(Arc::new(builder.build().expect("config")), now);
+    client.set_active(true);
+    client.handle_timeout(now).expect("start");
+    client
+}
+
 fn builder(suites: &[Dtls12CipherSuite]) -> ConfigBuilder {
     Config::builder()
         .dtls12_cipher_suites(suites)
@@ -53,37 +68,67 @@ fn offer(encrypt_then_mac: bool) -> Offer<'static> {
     }
 }
 
-fn session(encrypt_then_mac: bool) -> (Dtls, Session) {
-    let mut server = psk_server_with(builder(&[PSK_CBC]));
-    let connected = connect(&mut server, &offer(encrypt_then_mac), PSK);
+/// Which side dimpl is.
+#[derive(Clone, Copy, Debug)]
+enum Role {
+    Server,
+    Client,
+}
+
+/// Each side of dimpl, with and without encrypt-then-MAC.
+const EVERY: [(Role, bool); 4] = [
+    (Role::Server, false),
+    (Role::Server, true),
+    (Role::Client, false),
+    (Role::Client, true),
+];
+
+fn session_with(role: Role, encrypt_then_mac: bool, builder: ConfigBuilder) -> (Dtls, Session) {
+    let (dtls, connected) = match role {
+        Role::Server => {
+            let mut server = psk_server_with(builder);
+            let connected = connect(&mut server, &offer(encrypt_then_mac), PSK);
+            (server, connected)
+        }
+        Role::Client => {
+            let mut client = psk_client_with(builder);
+            let answer = encrypt_then_mac.then_some(&[][..]);
+            let connected = accept(&mut client, answer, PSK);
+            (client, connected)
+        }
+    };
     let (session, polled) = connected.expect("a session");
     assert!(polled.connected);
     assert_eq!(session.hello.encrypt_then_mac, encrypt_then_mac);
-    (server, session)
+    (dtls, session)
 }
 
-/// What the server says to a datagram: neither an error nor an answer.
-fn receive(server: &mut Dtls, packet: &[u8]) -> Vec<Vec<u8>> {
-    server.handle_packet(packet).expect("no error");
+fn session(role: Role, encrypt_then_mac: bool) -> (Dtls, Session) {
+    session_with(role, encrypt_then_mac, builder(&[PSK_CBC]))
+}
+
+/// What dimpl says to a datagram: neither an error nor an answer.
+fn receive(dtls: &mut Dtls, packet: &[u8]) -> Vec<Vec<u8>> {
+    dtls.handle_packet(packet).expect("no error");
     let Polled {
         packets,
         connected,
         data,
         close_notify,
-    } = poll(server);
+    } = poll(dtls);
     assert!(packets.is_empty() && !connected && !close_notify);
     data
 }
 
 #[test]
-fn encrypt_then_mac_is_used_if_and_only_if_the_client_offers_it() {
-    for encrypt_then_mac in [false, true] {
-        let (mut server, session) = session(encrypt_then_mac);
+fn encrypt_then_mac_is_used_if_and_only_if_both_sides_have_it() {
+    for (role, encrypt_then_mac) in EVERY {
+        let (mut dtls, session) = session(role, encrypt_then_mac);
         let ping = session.ours.seal(APPLICATION_DATA, 1, b"ping");
-        assert_eq!(receive(&mut server, &ping), [b"ping"]);
+        assert_eq!(receive(&mut dtls, &ping), [b"ping"]);
 
-        server.send_application_data(b"pong").expect("send");
-        let sent = records(&poll(&mut server).packets);
+        dtls.send_application_data(b"pong").expect("send");
+        let sent = records(&poll(&mut dtls).packets);
         assert_eq!(sent.len(), 1);
         assert_eq!(session.theirs.open(&sent[0]), b"pong");
     }
@@ -108,15 +153,18 @@ fn an_aead_suite_never_comes_with_encrypt_then_mac() {
     assert_eq!(server_hello(&packets), (PSK_CCM.as_u16(), false));
 }
 
-/// Records that a server must refuse, with the same sequence number as an honest one.
-fn wrong_records(ours: &Protection, seq: u64) -> Vec<(&'static str, Vec<u8>)> {
-    let kind = APPLICATION_DATA;
+/// Records that must be refused, with the same type and sequence number as an honest one.
+fn wrong_records(
+    ours: &Protection,
+    kind: u8,
+    seq: u64,
+    content: &[u8],
+) -> Vec<(&'static str, Vec<u8>)> {
     let iv = [9; IV_LEN];
     let mac_len = if ours.encrypt_then_mac { 0 } else { MAC_LEN };
-    // 5 blocks: 3 bytes, a MAC if it is in there, and padding
-    let more = if ours.encrypt_then_mac { 4 } else { 2 };
-    let plaintext = ours.plaintext(kind, seq, b"bad", more);
-    assert_eq!(plaintext.len(), 80);
+    // The content, a MAC if it is in there, and more padding than there has to be
+    let plaintext = ours.plaintext(kind, seq, content, 2);
+    let len = plaintext.len();
     let changed = |at: usize| {
         let mut plaintext = plaintext.clone();
         plaintext[at] ^= 1;
@@ -125,22 +173,22 @@ fn wrong_records(ours: &Protection, seq: u64) -> Vec<(&'static str, Vec<u8>)> {
     let honest = ours.seal_blocks(kind, seq, iv, &plaintext);
     let truncated = |by: usize| {
         let fragment = &honest[HEADER_LEN..honest.len() - by];
-        cbc_client::record(kind, 1, seq, fragment)
+        cbc_peer::record(kind, 1, seq, fragment)
     };
     let mut wrong = vec![
-        ("first byte of padding", changed(3 + mac_len)),
-        ("last byte of padding", changed(78)),
-        ("length of padding", changed(79)),
+        ("first byte of padding", changed(content.len() + mac_len)),
+        ("last byte of padding", changed(len - 2)),
+        ("length of padding", changed(len - 1)),
         (
             "padding longer than the record",
-            ours.seal_blocks(kind, seq, iv, &[200; 80]),
+            ours.seal_blocks(kind, seq, iv, &vec![200; len]),
         ),
-        ("no block after the IV", truncated(80)),
+        ("no block after the IV", truncated(len)),
         ("a block less", truncated(16)),
         ("a byte less", truncated(1)),
-        ("nothing", cbc_client::record(kind, 1, seq, &[])),
+        ("nothing", cbc_peer::record(kind, 1, seq, &[])),
         ("other sequence number", {
-            let mut other = ours.seal(kind, seq + 1, b"bad");
+            let mut other = ours.seal(kind, seq + 1, content);
             other[5..11].copy_from_slice(&honest[5..11]);
             other
         }),
@@ -155,7 +203,7 @@ fn wrong_records(ours: &Protection, seq: u64) -> Vec<(&'static str, Vec<u8>)> {
         *other.last_mut().unwrap() ^= 1;
         wrong.push(("MAC", other));
     } else {
-        wrong.push(("MAC", changed(3)));
+        wrong.push(("MAC", changed(content.len())));
         wrong.push(("content", changed(0)));
     }
     wrong
@@ -165,34 +213,37 @@ fn wrong_records(ours: &Protection, seq: u64) -> Vec<(&'static str, Vec<u8>)> {
 /// section 4.1.2.6, only has what was authentic.
 #[test]
 fn every_wrong_record_is_dropped_in_silence() {
-    for encrypt_then_mac in [false, true] {
-        let (mut server, session) = session(encrypt_then_mac);
+    for (role, encrypt_then_mac) in EVERY {
+        let (mut dtls, session) = session(role, encrypt_then_mac);
         for seq in [1, 2] {
-            for (what, wrong) in wrong_records(&session.ours, seq) {
-                let data = receive(&mut server, &wrong);
-                assert!(data.is_empty(), "{what}, {encrypt_then_mac}: {data:?}");
+            for (what, wrong) in wrong_records(&session.ours, APPLICATION_DATA, seq, b"bad") {
+                let data = receive(&mut dtls, &wrong);
+                assert!(
+                    data.is_empty(),
+                    "{what}, {role:?}, {encrypt_then_mac}: {data:?}"
+                );
             }
             let honest = session.ours.seal(APPLICATION_DATA, seq, b"good");
-            assert_eq!(receive(&mut server, &honest), [b"good"]);
-            assert!(receive(&mut server, &honest).is_empty(), "a replay");
+            assert_eq!(receive(&mut dtls, &honest), [b"good"]);
+            assert!(receive(&mut dtls, &honest).is_empty(), "a replay");
         }
         // None of them started a timer or an answer that comes later.
         let later = Instant::now() + Duration::from_secs(3);
-        server.handle_timeout(later).expect("later");
-        assert!(poll(&mut server).packets.is_empty());
+        dtls.handle_timeout(later).expect("later");
+        assert!(poll(&mut dtls).packets.is_empty());
     }
 }
 
-/// A server that reads on would tell an attacker about as many guesses as fit in a datagram.
+/// An endpoint that reads on would tell an attacker about as many guesses as fit in a datagram.
 #[test]
 fn a_datagram_with_wrong_records_is_not_read_to_its_end() {
-    for encrypt_then_mac in [false, true] {
+    for (role, encrypt_then_mac) in EVERY {
         let honest = |ours: &Protection| ours.seal(APPLICATION_DATA, 9, b"good");
         for (what, arrives) in [("3 wrong", true), ("4 wrong", false)] {
             for kind in 0..3 {
-                let (mut server, session) = session(encrypt_then_mac);
+                let (mut dtls, session) = session(role, encrypt_then_mac);
                 // Wrong padding or a wrong MAC, or one after the other: they count the same.
-                let wrong = wrong_records(&session.ours, 1);
+                let wrong = wrong_records(&session.ours, APPLICATION_DATA, 1, b"bad");
                 let wrong = |name| {
                     let found = wrong.iter().find(|(what, _)| *what == name);
                     &found.expect("a record").1[..]
@@ -207,7 +258,7 @@ fn a_datagram_with_wrong_records_is_not_read_to_its_end() {
                     packet.extend(mac);
                 }
                 packet.extend(honest(&session.ours));
-                let data = receive(&mut server, &packet);
+                let data = receive(&mut dtls, &packet);
                 assert_eq!(data.len(), usize::from(arrives), "{what}, {kind}");
             }
         }
@@ -215,9 +266,9 @@ fn a_datagram_with_wrong_records_is_not_read_to_its_end() {
 }
 
 #[test]
-fn padding_can_be_as_long_as_the_client_likes() {
-    for encrypt_then_mac in [false, true] {
-        let (mut server, session) = session(encrypt_then_mac);
+fn padding_can_be_as_long_as_the_peer_likes() {
+    for (role, encrypt_then_mac) in EVERY {
+        let (mut dtls, session) = session(role, encrypt_then_mac);
         for more in 0..15 {
             let seq = 1 + more as u64;
             let plaintext = session.ours.plaintext(APPLICATION_DATA, seq, b"ping", more);
@@ -225,18 +276,18 @@ fn padding_can_be_as_long_as_the_client_likes() {
                 session
                     .ours
                     .seal_blocks(APPLICATION_DATA, seq, [more as u8; 16], &plaintext);
-            assert_eq!(receive(&mut server, &packet), [b"ping"]);
+            assert_eq!(receive(&mut dtls, &packet), [b"ping"]);
         }
     }
 }
 
 #[test]
-fn an_alert_of_the_client_closes_the_session() {
-    for encrypt_then_mac in [false, true] {
-        let (mut server, session) = session(encrypt_then_mac);
+fn an_alert_of_the_peer_closes_the_session() {
+    for (role, encrypt_then_mac) in EVERY {
+        let (mut dtls, session) = session(role, encrypt_then_mac);
         let close_notify = session.ours.seal(ALERT, 1, &[1, 0]);
-        server.handle_packet(&close_notify).expect("no error");
-        assert!(poll(&mut server).close_notify);
+        dtls.handle_packet(&close_notify).expect("no error");
+        assert!(poll(&mut dtls).close_notify);
     }
 }
 
@@ -244,11 +295,11 @@ fn an_alert_of_the_client_closes_the_session() {
 fn records_have_new_ivs_and_the_length_they_should() {
     // Those of all sessions: one that follows from the sequence number would be there twice.
     let mut ivs = Vec::new();
-    for encrypt_then_mac in [false, true, false, true] {
-        let (mut server, session) = session(encrypt_then_mac);
+    for (role, encrypt_then_mac) in EVERY {
+        let (mut dtls, session) = session(role, encrypt_then_mac);
         for len in 0..70 {
-            server.send_application_data(&vec![7; len]).expect("send");
-            let sent = records(&poll(&mut server).packets);
+            dtls.send_application_data(&vec![7; len]).expect("send");
+            let sent = records(&poll(&mut dtls).packets);
             assert_eq!(sent.len(), 1);
             let padded = (len / 16 + 1) * 16;
             assert_eq!(sent[0].len(), HEADER_LEN + IV_LEN + MAC_LEN + padded);
@@ -264,16 +315,15 @@ fn records_have_new_ivs_and_the_length_they_should() {
 /// Records share a datagram as long as the longest padding would fit.
 #[test]
 fn datagrams_stay_within_the_mtu() {
-    for encrypt_then_mac in [false, true] {
-        let mut server = psk_server_with(builder(&[PSK_CBC]).mtu(300));
-        let connected = connect(&mut server, &offer(encrypt_then_mac), PSK);
-        let (session, _) = connected.expect("a session");
+    for (role, encrypt_then_mac) in EVERY {
+        let builder = builder(&[PSK_CBC]).mtu(300);
+        let (mut dtls, session) = session_with(role, encrypt_then_mac, builder);
         let mut shared = 0;
         for len in 0..=208 {
             for _ in 0..3 {
-                server.send_application_data(&vec![7; len]).expect("send");
+                dtls.send_application_data(&vec![7; len]).expect("send");
             }
-            let packets = poll(&mut server).packets;
+            let packets = poll(&mut dtls).packets;
             assert!(packets.iter().all(|packet| packet.len() <= 300), "{len}");
             let sent = records(&packets);
             assert_eq!(sent.len(), 3);
@@ -300,7 +350,7 @@ fn the_least_mtu_has_room_for_the_handshake() {
     assert_eq!(build(100).map(drop), too_small);
 
     let mut server = Dtls::new_12_psk(Arc::new(build(101).expect("config")), Instant::now());
-    let mut client = ossl_client(true);
+    let mut client = ossl_with_cbc(true);
     let packets = handshake_with_ossl(&mut server, &mut client).expect("a session");
     // The data after it is as long as the application says.
     let mut handshake = packets
@@ -329,12 +379,12 @@ fn a_repeated_finished_is_encrypted_anew() {
         // The ClientKeyExchange of the client again, as nobody protects it
         let mut body = vec![16, 0, 0, 8, 0, 1, 0, 0, 0, 0, 0, 8, 0, 6];
         body.extend(b"device");
-        let again = cbc_client::record(HANDSHAKE, 0, 3, &body);
+        let again = cbc_peer::record(HANDSHAKE, 0, 3, &body);
         server.handle_packet(&again).expect("no error");
         let second = records(&poll(&mut server).packets).pop();
         let second = second.expect("Finished again");
 
-        assert_ne!(cbc_client::seq(&first), cbc_client::seq(&second));
+        assert_ne!(cbc_peer::seq(&first), cbc_peer::seq(&second));
         assert_ne!(
             first[HEADER_LEN..][..IV_LEN],
             second[HEADER_LEN..][..IV_LEN]
@@ -357,7 +407,7 @@ fn they_are_off_unless_the_config_names_them() {
     assert!(!has_cbc(&config));
 
     let mut server = Dtls::new_12_psk(Arc::new(config), Instant::now());
-    let error = handshake_with_ossl(&mut server, &mut ossl_client(true)).expect_err("no suite");
+    let error = handshake_with_ossl(&mut server, &mut ossl_with_cbc(true)).expect_err("no suite");
     let expected = dimpl::SecurityError::NoMutuallyAcceptableCipherSuite;
     assert_eq!(error, Error::SecurityError(expected));
 
@@ -412,7 +462,7 @@ fn openssl_is_told_that_its_key_is_wrong() {
         for (identity, key) in [(&b"stranger"[..], PSK), (b"device", b"another key of 1")] {
             let mut server = psk_server_with(builder(&[PSK_CBC]));
             let options = match encrypt_then_mac {
-                true => openssl::ssl::SslOptions::empty(),
+                true => SslOptions::empty(),
                 false => NO_ENCRYPT_THEN_MAC,
             };
             let suites = "PSK-AES128-CBC-SHA256";
@@ -440,48 +490,239 @@ fn openssl_is_told_that_its_key_is_wrong() {
     }
 }
 
+/// The first record that a client gets under the new keys is the server's Finished. What is wrong with
+/// it shows neither in what the client sends, nor in when.
 #[test]
-fn a_client_for_pre_shared_keys_cannot_have_them() {
-    let only = |suites: &[Dtls12CipherSuite]| {
-        Config::builder()
-            .dtls12_cipher_suites(suites)
-            .dtls13_cipher_suites(&[])
-            .with_psk_client(b"device".to_vec(), Arc::new(OnePsk))
-            .build()
+fn a_client_does_not_show_what_is_wrong_with_a_finished() {
+    let what_is_sent = |encrypt_then_mac: bool, name: Option<&str>| {
+        // The seed is for the times at which it sends again.
+        let start = Instant::now();
+        let mut client = psk_client_at(start, builder(&[PSK_CBC]).dangerously_set_rng_seed(7));
+        let answer = encrypt_then_mac.then_some(&[][..]);
+        let begun = begin_to_accept(&mut client, answer, PSK);
+        let (session, finished) = begun.expect("the flight of the client");
+        let change = cbc_peer::record(CHANGE_CIPHER_SPEC, 0, 2, &[1]);
+        assert!(receive(&mut client, &change).is_empty());
+        let wrong = wrong_records(&session.ours, HANDSHAKE, 0, &finished);
+        for (what, wrong) in &wrong {
+            if name == Some(what) {
+                assert!(receive(&mut client, wrong).is_empty(), "{what}");
+            }
+        }
+
+        let mut sent = Vec::new();
+        for tenth in 1..=50 {
+            let now = start + Duration::from_millis(100 * tenth);
+            client.handle_timeout(now).expect("no error");
+            for record in records(&poll(&mut client).packets) {
+                sent.push((tenth, record[0], record[4], record.len()));
+            }
+        }
+        assert!(!sent.is_empty(), "it sends its flight again");
+
+        // The true one still comes through.
+        let honest = session.ours.seal(HANDSHAKE, 0, &finished);
+        client.handle_packet(&honest).expect("no error");
+        assert!(poll(&mut client).connected);
+        (sent, wrong.into_iter().map(|(what, _)| what))
     };
-    let none = Error::ConfigError(ConfigError::NoCipherSuitesAfterFiltering);
-    assert_eq!(only(&[PSK_CBC]).map(drop), Err(none));
-
-    let config = Arc::new(only(&[PSK_CBC, PSK_CCM]).expect("config"));
-    assert_eq!(suites_of(&config), [PSK_CCM]);
-    let now = Instant::now();
-    let _ = PskClient::new(Arc::clone(&config), now);
-    let mut client = Dtls::new_12_psk(config, now);
-    client.set_active(true);
-    client.handle_timeout(now).expect("start");
-    assert_eq!(offered(&poll(&mut client).packets[0]), [PSK_CCM.as_u16()]);
+    for encrypt_then_mac in [false, true] {
+        let (untouched, names) = what_is_sent(encrypt_then_mac, None);
+        for name in names {
+            let (sent, _) = what_is_sent(encrypt_then_mac, Some(name));
+            assert_eq!(sent, untouched, "{name}, {encrypt_then_mac}");
+        }
+    }
 }
 
-/// The suites in a ClientHello without a session ID.
-fn offered(packet: &[u8]) -> Vec<u16> {
-    let body = &packet[HEADER_LEN + 12..];
+#[test]
+fn a_client_does_not_go_on_after_an_answer_with_encrypt_then_mac_that_is_not_empty() {
+    let mut client = psk_client_with(builder(&[PSK_CBC]));
+    assert!(begin_to_accept(&mut client, Some(&[0]), PSK).is_none());
+}
+
+/// What the first datagram of a client offers.
+fn offered(client: &mut Dtls) -> (Vec<u16>, bool) {
+    let packet = poll(client).packets.remove(0);
     assert_eq!(packet[HEADER_LEN], 1);
-    let rest = &body[36 + usize::from(body[35])..];
-    let len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
-    let suites = rest[2..2 + len].as_chunks::<2>().0;
-    suites
-        .iter()
-        .map(|suite| u16::from_be_bytes(*suite))
-        .collect()
+    let hello = read_client_hello(&packet[HEADER_LEN + 12..]);
+    (hello.suites, hello.encrypt_then_mac)
 }
 
-fn ossl_client(encrypt_then_mac: bool) -> OsslDtlsImpl {
-    let list = "PSK-AES128-CBC-SHA256";
+#[test]
+fn a_client_offers_them_last_and_only_if_its_config_names_them() {
+    let psk_chacha = Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256;
+    let suites = [PSK_CBC, ECDSA_CBC, PSK_CCM, psk_chacha];
+    let (offers, encrypt_then_mac) = offered(&mut psk_client_with(builder(&suites)));
+    assert_eq!(offers.len(), 3);
+    assert_eq!(offers.last(), Some(&PSK_CBC.as_u16()));
+    assert!(encrypt_then_mac);
+
+    let (offers, encrypt_then_mac) = offered(&mut psk_client_with(builder(&[PSK_CCM])));
+    assert_eq!(offers, [PSK_CCM.as_u16()]);
+    assert!(!encrypt_then_mac);
+    for builder in [Config::builder(), builder(Dtls12CipherSuite::all())] {
+        let (offers, encrypt_then_mac) = offered(&mut psk_client_with(builder));
+        assert!(!offers.contains(&PSK_CBC.as_u16()) && !encrypt_then_mac);
+    }
+}
+
+/// The same with the client that has nothing but pre-shared keys.
+#[test]
+fn a_psk_client_can_have_them() {
+    let builder = builder(&[PSK_CBC]).with_psk_client(b"device".to_vec(), Arc::new(OnePsk));
+    let now = Instant::now();
+    let mut client = PskClient::new(Arc::new(builder.build().expect("config")), now);
+    client.handle_timeout(now).expect("start");
+    let mut buffer = [0; 2048];
+    let Output::Packet(packet) = client.poll_output(&mut buffer) else {
+        panic!("no ClientHello");
+    };
+    let hello = read_client_hello(&packet[HEADER_LEN + 12..]);
+    assert_eq!(hello.suites, [PSK_CBC.as_u16()]);
+}
+
+/// Put `to` in the place of `from` in a hello, after its random.
+fn replace(packet: &mut [u8], from: &[u8], to: &[u8]) {
+    let rest = &mut packet[HEADER_LEN + 12 + 34..];
+    let places = rest.windows(from.len()).enumerate();
+    let places: Vec<_> = places.filter(|(_, bytes)| *bytes == from).collect();
+    assert_eq!(places.len(), 1, "{from:x?}");
+    let at = places[0].0;
+    rest[at..at + to.len()].copy_from_slice(to);
+}
+
+/// What somebody on the way changes, in the ClientHello or in the ServerHello.
+type Change<'a> = (&'a str, u8, &'a [u8], &'a [u8]);
+
+/// Both sides go on under a changed hello, and then neither takes the other's Finished (RFC 5246,
+/// section 7.4.9). Gives the suite that the server chose.
+fn under_a_changed_hello(mut client: Dtls, mut server: Dtls, change: Change) -> u16 {
+    let (what, kind, from, to) = change;
+    let start = Instant::now();
+    let mut suite = None;
+    let mut finished = false;
+    for tenth in 0..30 {
+        let now = start + Duration::from_millis(100 * tenth);
+        // Either may have given up: it was told that the other's proof is wrong.
+        let _ = client.handle_timeout(now);
+        let _ = server.handle_timeout(now);
+        for _ in 0..4 {
+            let polled = poll(&mut client);
+            assert!(!polled.connected, "the client, {what}");
+            for mut packet in polled.packets {
+                if kind == packet[HEADER_LEN] && packet[0] == HANDSHAKE && packet[4] == 0 {
+                    replace(&mut packet, from, to);
+                }
+                finished |= records(&[packet.clone()])
+                    .iter()
+                    .any(|record| record[0] == HANDSHAKE && record[4] == 1);
+                let _ = server.handle_packet(&packet);
+            }
+            let polled = poll(&mut server);
+            assert!(!polled.connected, "the server, {what}");
+            for mut packet in polled.packets {
+                if packet[0] == HANDSHAKE && packet[4] == 0 && packet[HEADER_LEN] == 2 {
+                    suite = Some(server_hello(&[packet.clone()]).0);
+                    if kind == 2 {
+                        replace(&mut packet, from, to);
+                    }
+                }
+                let _ = client.handle_packet(&packet);
+            }
+        }
+    }
+    assert!(finished, "the client goes on until its Finished, {what}");
+    suite.expect("ServerHello")
+}
+
+/// Suites that no one has (RFC 8701), and an extension that no one knows.
+const NO_SUITE: [u8; 2] = [0x0a, 0x0a];
+const ENCRYPT_THEN_MAC: [u8; 4] = [0, 22, 0, 0];
+const NO_EXTENSION: [u8; 4] = [0x0a, 0x0a, 0, 0];
+
+#[test]
+fn nobody_on_the_way_can_bring_a_client_to_cbc() {
+    let both = [PSK_CCM, PSK_CBC];
+    let ccm = PSK_CCM.as_u16().to_be_bytes();
+    let cbc = PSK_CBC.as_u16().to_be_bytes();
+    let changes: [(Change, &[Dtls12CipherSuite], _); 4] = [
+        (("no better suite", 1, &ccm, &NO_SUITE), &both, PSK_CBC),
+        (
+            ("another suite in the answer", 2, &ccm, &cbc),
+            &both,
+            PSK_CCM,
+        ),
+        (
+            (
+                "no offer of encrypt-then-MAC",
+                1,
+                &ENCRYPT_THEN_MAC,
+                &NO_EXTENSION,
+            ),
+            &both[1..],
+            PSK_CBC,
+        ),
+        (
+            (
+                "no encrypt-then-MAC in the answer",
+                2,
+                &ENCRYPT_THEN_MAC,
+                &NO_EXTENSION,
+            ),
+            &both[1..],
+            PSK_CBC,
+        ),
+    ];
+    for (change, suites, expected) in changes {
+        let (client, server) = (
+            psk_client_with(builder(suites)),
+            psk_server_with(builder(suites)),
+        );
+        let suite = under_a_changed_hello(client, server, change);
+        assert_eq!(suite, expected.as_u16(), "{}", change.0);
+    }
+}
+
+fn ossl_psk(list: &str, options: SslOptions) -> OsslDtlsImpl {
+    OsslDtlsImpl::new_psk_with_options(list, b"device", PSK, options).expect("OpenSSL")
+}
+
+#[test]
+fn a_client_gets_through_to_openssl_with_nothing_else() {
+    for encrypt_then_mac in [false, true] {
+        let mut client = psk_client_with(builder(&[PSK_CBC, PSK_CCM]));
+        let mut server = ossl_with_cbc(encrypt_then_mac);
+        let packets = handshake_with_ossl(&mut client, &mut server).expect("a session");
+        let expected = (PSK_CBC.as_u16(), encrypt_then_mac);
+        assert_eq!(server_hello(&packets), expected);
+    }
+}
+
+/// OpenSSL goes by the order of the client, unless it is told to go by its own. The client cannot tell
+/// the second from a server that has nothing else.
+#[test]
+fn it_is_for_the_server_to_choose() {
+    let list = "PSK-AES128-CBC-SHA256:PSK-AES128-CCM8:@SECLEVEL=0";
+    for (options, expected) in [
+        (SslOptions::empty(), PSK_CCM),
+        (SslOptions::CIPHER_SERVER_PREFERENCE, PSK_CBC),
+    ] {
+        let mut client = psk_client_with(builder(&[PSK_CBC, PSK_CCM]));
+        let mut server = ossl_psk(list, options);
+        let packets = handshake_with_ossl(&mut client, &mut server).expect("a session");
+        let expected = (expected.as_u16(), expected.is_cbc());
+        assert_eq!(server_hello(&packets), expected);
+    }
+}
+
+/// OpenSSL with only this suite, for either side.
+fn ossl_with_cbc(encrypt_then_mac: bool) -> OsslDtlsImpl {
     let options = match encrypt_then_mac {
-        true => openssl::ssl::SslOptions::empty(),
+        true => SslOptions::empty(),
         false => NO_ENCRYPT_THEN_MAC,
     };
-    OsslDtlsImpl::new_psk_with_options(list, b"device", PSK, options).expect("OpenSSL client")
+    ossl_psk("PSK-AES128-CBC-SHA256", options)
 }
 
 /// Suite, and whether encrypt-then-MAC was agreed on.
@@ -490,17 +731,14 @@ fn server_hello(packets: &[Vec<u8>]) -> (u16, bool) {
         .into_iter()
         .find(|record| record[0] == HANDSHAKE && record[4] == 0 && record[HEADER_LEN] == 2);
     let hello = hello.expect("ServerHello");
-    let hello = cbc_client::read_server_hello(&hello[HEADER_LEN + 12..]).1;
+    let hello = cbc_peer::read_server_hello(&hello[HEADER_LEN + 12..]).1;
     (hello.suite, hello.encrypt_then_mac)
 }
 
-/// A handshake, and data of several lengths both ways. Gives what our server sent.
+/// A handshake, and data of several lengths both ways. Gives what the server sent.
 ///
 /// Each record with data from OpenSSL comes damaged, then whole, then again.
-fn handshake_with_ossl(
-    server: &mut Dtls,
-    client: &mut OsslDtlsImpl,
-) -> Result<Vec<Vec<u8>>, Error> {
+fn handshake_with_ossl(dtls: &mut Dtls, ossl: &mut OsslDtlsImpl) -> Result<Vec<Vec<u8>>, Error> {
     let lengths = [1, 15, 16, 17, 100, 1000];
     let mut packets = Vec::new();
     let mut events = VecDeque::new();
@@ -508,40 +746,46 @@ fn handshake_with_ossl(
     let mut received = Vec::new();
     let mut to_send = lengths.iter();
     let mut sent = false;
-    server.handle_timeout(Instant::now())?;
-    client.set_active(true);
-    client.handle_handshake(&mut events).expect("start");
+    let is_client = dtls.is_active();
+    dtls.handle_timeout(Instant::now())?;
+    ossl.set_active(!is_client);
+    ossl.handle_handshake(&mut events).expect("start");
     loop {
         let mut idle = true;
-        while let Some(packet) = client.poll_datagram() {
+        while let Some(packet) = ossl.poll_datagram() {
             idle = false;
             if packet[0] == APPLICATION_DATA {
                 let mut damaged = packet.to_vec();
                 *damaged.last_mut().unwrap() ^= 1;
-                server.handle_packet(&damaged)?;
-                server.handle_packet(&packet)?;
+                dtls.handle_packet(&damaged)?;
+                dtls.handle_packet(&packet)?;
             }
-            server.handle_packet(&packet)?;
+            dtls.handle_packet(&packet)?;
+            if is_client {
+                packets.push(packet.to_vec());
+            }
         }
-        let polled = poll(server);
+        let polled = poll(dtls);
         connected |= polled.connected;
         received.extend(polled.data);
         for packet in polled.packets {
             idle = false;
-            let result = client.handle_receive(&packet, &mut events);
+            let result = ossl.handle_receive(&packet, &mut events);
             result.expect("OpenSSL takes it");
-            packets.push(packet);
+            if !is_client {
+                packets.push(packet);
+            }
         }
-        if connected && client.is_connected() && !sent {
+        if connected && ossl.is_connected() && !sent {
             (sent, idle) = (true, false);
             for len in lengths {
-                client.handle_input(&vec![1; len]).expect("send");
+                ossl.handle_input(&vec![1; len]).expect("send");
             }
         }
         // OpenSSL reads one record at a time, and we could put several in a datagram.
         if sent && let Some(len) = to_send.next() {
             idle = false;
-            server.send_application_data(&vec![2; *len])?;
+            dtls.send_application_data(&vec![2; *len])?;
         }
         if idle {
             break;
@@ -564,7 +808,7 @@ fn pre_shared_keys_work_with_openssl() {
     for encrypt_then_mac in [false, true] {
         let config = Config::builder().dtls12_cipher_suites(&[PSK_CBC, PSK_CCM]);
         let mut server = psk_server_with(config);
-        let mut client = ossl_client(encrypt_then_mac);
+        let mut client = ossl_with_cbc(encrypt_then_mac);
         let packets = handshake_with_ossl(&mut server, &mut client).expect("a session");
         let expected = (PSK_CBC.as_u16(), encrypt_then_mac);
         assert_eq!(server_hello(&packets), expected);
@@ -591,8 +835,8 @@ mod certificates {
         }
     }
 
-    fn server(raw_public_key: bool, suites: &[Dtls12CipherSuite]) -> Dtls {
-        let config = Config::builder().dtls12_cipher_suites(suites);
+    fn endpoint(raw_public_key: bool, suites: &[Dtls12CipherSuite]) -> Dtls {
+        let config = builder(suites);
         let config = match suites.iter().any(|suite| suite.is_psk()) {
             true => config.with_psk_server(None, Arc::new(OnePsk)),
             false => config,
@@ -609,10 +853,17 @@ mod certificates {
         } else {
             credentials.with_certificate(certificate)
         };
-        Dtls::new_12_with_credentials(config, credentials, Instant::now()).expect("server")
+        Dtls::new_12_with_credentials(config, credentials, Instant::now()).expect("endpoint")
     }
 
-    fn client(raw_public_key: bool, encrypt_then_mac: bool, list: &str) -> OsslDtlsImpl {
+    fn active(mut dtls: Dtls) -> Dtls {
+        dtls.set_active(true);
+        dtls.handle_timeout(Instant::now()).expect("start");
+        dtls
+    }
+
+    /// OpenSSL for either side.
+    fn ossl(raw_public_key: bool, encrypt_then_mac: bool, list: &str) -> OsslDtlsImpl {
         let certificate = OsslDtlsCert::new(DtlsCertOptions::default());
         let number = if raw_public_key { 2 } else { 0 };
         OsslDtlsImpl::new_configured(certificate, list, |ctx| {
@@ -628,16 +879,16 @@ mod certificates {
                 Ok(PSK.len())
             });
         })
-        .expect("OpenSSL client")
+        .expect("OpenSSL")
     }
 
     #[test]
     fn certificates_and_raw_public_keys_work_with_openssl() {
         for encrypt_then_mac in [false, true] {
             for raw_public_key in [false, true] {
-                let mut server = server(raw_public_key, &[PSK_CBC, ECDSA_CBC, PSK_CCM]);
+                let mut server = endpoint(raw_public_key, &[PSK_CBC, ECDSA_CBC, PSK_CCM]);
                 let list = "ECDHE-ECDSA-AES128-SHA256";
-                let mut client = client(raw_public_key, encrypt_then_mac, list);
+                let mut client = ossl(raw_public_key, encrypt_then_mac, list);
                 let packets = handshake_with_ossl(&mut server, &mut client).expect("a session");
                 let expected = (ECDSA_CBC.as_u16(), encrypt_then_mac);
                 assert_eq!(server_hello(&packets), expected);
@@ -649,8 +900,8 @@ mod certificates {
     fn the_client_says_which_of_the_two_comes_first() {
         let (ecdsa, psk) = ("ECDHE-ECDSA-AES128-SHA256", "PSK-AES128-CBC-SHA256");
         for (list, expected) in [([ecdsa, psk], ECDSA_CBC), ([psk, ecdsa], PSK_CBC)] {
-            let mut server = server(false, &[PSK_CBC, ECDSA_CBC]);
-            let mut client = client(false, true, &list.join(":"));
+            let mut server = endpoint(false, &[PSK_CBC, ECDSA_CBC]);
+            let mut client = ossl(false, true, &list.join(":"));
             let packets = handshake_with_ossl(&mut server, &mut client).expect("a session");
             assert_eq!(server_hello(&packets), (expected.as_u16(), true));
         }
@@ -659,65 +910,89 @@ mod certificates {
     #[test]
     fn any_other_suite_comes_first_with_certificates_too() {
         let gcm = Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256;
-        let mut server = server(false, &[ECDSA_CBC, gcm]);
+        let mut server = endpoint(false, &[ECDSA_CBC, gcm]);
         let list = "ECDHE-ECDSA-AES128-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256";
-        let mut client = client(false, true, list);
+        let mut client = ossl(false, true, list);
         let packets = handshake_with_ossl(&mut server, &mut client).expect("a session");
         assert_eq!(server_hello(&packets), (gcm.as_u16(), false));
     }
 
-    /// The suites come from one config, which may be that of a server.
     #[test]
-    fn a_client_never_offers_them() {
-        let now = Instant::now();
-        let certificate = || generate_self_signed_certificate().expect("certificate");
+    fn a_client_reaches_openssl_with_certificates_and_raw_public_keys() {
         let gcm = Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256;
-        let config =
-            |suites: &[Dtls12CipherSuite]| Arc::new(builder(suites).build().expect("config"));
-        for auto in [false, true] {
-            let config = config(&[ECDSA_CBC, gcm]);
-            let mut client = match auto {
-                true => Dtls::new_auto(config, certificate(), now),
-                false => Dtls::new_12(config, certificate(), now),
-            };
-            client.set_active(true);
-            client.handle_timeout(now).expect("start");
-            let offered = offered(&poll(&mut client).packets[0]);
-            assert!(offered.contains(&gcm.as_u16()), "{offered:x?}");
-            assert!(!offered.contains(&ECDSA_CBC.as_u16()), "{offered:x?}");
-        }
+        for encrypt_then_mac in [false, true] {
+            for raw_public_key in [false, true] {
+                let mut client = active(endpoint(raw_public_key, &[ECDSA_CBC, gcm]));
+                let list = "ECDHE-ECDSA-AES128-SHA256";
+                let mut server = ossl(raw_public_key, encrypt_then_mac, list);
+                let packets = handshake_with_ossl(&mut client, &mut server).expect("a session");
+                let expected = (ECDSA_CBC.as_u16(), encrypt_then_mac);
+                assert_eq!(server_hello(&packets), expected);
 
-        let mut client = Dtls::new_12(config(&[ECDSA_CBC]), certificate(), now);
-        client.set_active(true);
-        let none = Error::ConfigError(ConfigError::NoCipherSuitesAfterFiltering);
-        assert_eq!(client.handle_timeout(now), Err(none));
+                // It comes last, and that is the order that OpenSSL goes by.
+                let mut client = active(endpoint(raw_public_key, &[ECDSA_CBC, gcm]));
+                let list = "ECDHE-ECDSA-AES128-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256";
+                let mut server = ossl(raw_public_key, encrypt_then_mac, list);
+                let packets = handshake_with_ossl(&mut client, &mut server).expect("a session");
+                assert_eq!(server_hello(&packets), (gcm.as_u16(), false));
+            }
+        }
     }
 
     #[test]
-    fn a_client_refuses_a_server_that_takes_one() {
+    fn nobody_on_the_way_can_bring_a_client_with_a_certificate_to_cbc() {
+        let gcm = Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256;
+        let number = gcm.as_u16().to_be_bytes();
+        for raw_public_key in [false, true] {
+            let endpoint = || endpoint(raw_public_key, &[ECDSA_CBC, gcm]);
+            let change = ("no better suite", 1, &number[..], &NO_SUITE[..]);
+            let suite = under_a_changed_hello(active(endpoint()), endpoint(), change);
+            assert_eq!(suite, ECDSA_CBC.as_u16());
+        }
+    }
+
+    /// Its ClientHello is also one of DTLS 1.3, and its config may be that of a server.
+    #[test]
+    fn an_auto_client_never_offers_them() {
         let now = Instant::now();
+        let certificate = generate_self_signed_certificate().expect("certificate");
         let gcm = Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256;
         let config = Arc::new(builder(&[ECDSA_CBC, gcm]).build().expect("config"));
-        let new = |active| {
-            let certificate = generate_self_signed_certificate().expect("certificate");
-            let mut dtls = Dtls::new_12(Arc::clone(&config), certificate, now);
-            dtls.set_active(active);
-            dtls.handle_timeout(now).expect("start");
-            dtls
-        };
-        let (mut client, mut server) = (new(true), new(false));
-        for packet in poll(&mut client).packets {
-            server.handle_packet(&packet).expect("ClientHello");
+        let mut client = active(Dtls::new_auto(Arc::clone(&config), certificate, now));
+        let (offers, encrypt_then_mac) = offered(&mut client);
+        assert!(offers.contains(&gcm.as_u16()), "{offers:x?}");
+        assert!(!offers.contains(&ECDSA_CBC.as_u16()), "{offers:x?}");
+        assert!(!encrypt_then_mac);
+    }
+
+    #[test]
+    fn a_client_refuses_a_server_that_takes_one_that_was_not_offered() {
+        let now = Instant::now();
+        let gcm = Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256;
+        let certificate = || generate_self_signed_certificate().expect("certificate");
+        let config =
+            |suites: &[Dtls12CipherSuite]| Arc::new(builder(suites).build().expect("config"));
+        let clients = [
+            Dtls::new_12(config(&[gcm]), certificate(), now),
+            Dtls::new_auto(config(&[gcm, ECDSA_CBC]), certificate(), now),
+        ];
+        for client in clients {
+            let mut client = active(client);
+            let mut server = Dtls::new_12(config(&[gcm]), certificate(), now);
+            server.handle_timeout(now).expect("start");
+            for packet in poll(&mut client).packets {
+                server.handle_packet(&packet).expect("ClientHello");
+            }
+            let mut packet = poll(&mut server).packets.remove(0);
+            let at = HEADER_LEN + 12 + 35;
+            assert_eq!(packet[at..at + 2], gcm.as_u16().to_be_bytes());
+            packet[at..at + 2].copy_from_slice(&ECDSA_CBC.as_u16().to_be_bytes());
+            let refused = dimpl::SecurityError::ServerSelectedDisallowedCipherSuite(ECDSA_CBC);
+            assert_eq!(
+                client.handle_packet(&packet),
+                Err(Error::SecurityError(refused))
+            );
         }
-        let mut packet = poll(&mut server).packets.remove(0);
-        let at = HEADER_LEN + 12 + 35;
-        assert_eq!(packet[at..at + 2], gcm.as_u16().to_be_bytes());
-        packet[at..at + 2].copy_from_slice(&ECDSA_CBC.as_u16().to_be_bytes());
-        let refused = dimpl::SecurityError::ServerSelectedDisallowedCipherSuite(ECDSA_CBC);
-        assert_eq!(
-            client.handle_packet(&packet),
-            Err(Error::SecurityError(refused))
-        );
     }
 
     /// The server that finds out the version also has to find out who authenticates how.
@@ -738,7 +1013,7 @@ mod certificates {
             let certificate = generate_self_signed_certificate().expect("certificate");
             let mut server = Dtls::new_auto(Arc::new(config), certificate, Instant::now());
             let mut client = if expected == PSK_CBC {
-                ossl_client(true)
+                ossl_with_cbc(true)
             } else {
                 let certificate = OsslDtlsCert::new(DtlsCertOptions::default());
                 let list = &list;

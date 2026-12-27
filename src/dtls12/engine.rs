@@ -241,10 +241,6 @@ impl Engine {
 
     /// Is the given cipher suite allowed by configuration
     pub fn is_cipher_suite_allowed(&self, suite: Dtls12CipherSuite) -> bool {
-        // Those with CBC are for servers only.
-        if self.is_client && suite.is_cbc() {
-            return false;
-        }
         self.config
             .dtls12_cipher_suites()
             .any(|cs| cs.suite() == suite)

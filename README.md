@@ -42,7 +42,7 @@ flash: a program that uses it instead of `Dtls` leaves out the servers and DTLS 
 - **PSK cipher suites (TLS 1.2 over DTLS)**
   - `PSK_AES128_CCM_8`
   - `ECDHE_PSK_CHACHA20_POLY1305_SHA256`
-- **CBC cipher suites (TLS 1.2 over DTLS)**: with the `cbc` feature, off by default, and only for servers
+- **CBC cipher suites (TLS 1.2 over DTLS)**: with the `cbc` feature, off by default
   - `ECDHE_ECDSA_AES128_CBC_SHA256`
   - `PSK_AES128_CBC_SHA256`
 - **Cipher suites (TLS 1.3 over DTLS)**
@@ -88,11 +88,12 @@ A certificate can come with those that lead to an authority: `Credentials::with_
 The `PeerVerifier` gets the whole chain of the peer. dimpl does not check that it leads anywhere.
 
 ### CBC cipher suites
-Some servers must have a suite with CBC for old clients, as those of LwM2M do. The `cbc` feature adds
+Some endpoints must have a suite with CBC for old peers, as the servers of LwM2M do. The `cbc` feature adds
 two, with AES-128 and HMAC-SHA256. They stay off until `ConfigBuilder::dtls12_cipher_suites` names them.
-A server takes any other suite that it has in common with the client first. A client never offers them.
+A server takes any other suite that it has in common with the client first. A client offers them last, and
+cannot tell a server that picks one in place of a better one from a server that has nothing else.
 
-Encrypt-then-MAC ([RFC 7366]) is used if the client offers it. Without it, padding and MAC are checked
+Encrypt-then-MAC ([RFC 7366]) is used if both sides have it. Without it, padding and MAC are checked
 by code that is written with no branch and no memory access that depends on them, against attacks such as
 Lucky Thirteen ([RFC 7457], section 2.4). A compiler does not guarantee that it stays so: the
 documentation of `dtls12_cipher_suites` says what is not promised.

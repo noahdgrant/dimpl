@@ -183,6 +183,12 @@ impl ServerHello {
                             ExtensionType::ServerCertificateType => {
                                 certificate_types.server = Some(parse_selected(data)?.1);
                             }
+                            // As in a ClientHello: it is empty (RFC 7366, section 2).
+                            ExtensionType::EncryptThenMac
+                                if cfg!(feature = "cbc") && !data.is_empty() =>
+                            {
+                                return Err(Err::Failure(Error::new(data, ErrorKind::LengthValue)));
+                            }
                             _ => {}
                         }
                         extensions_vec.try_push(ext).map_err(|_| {

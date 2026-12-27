@@ -16,7 +16,7 @@ path = ".."
 # Need rcgen to generate certificates for the Dtls instance
 features = ["rcgen", "cbc"]
 
-# The client of fuzz_cbc
+# The peer of fuzz_cbc
 [dependencies.aes]
 version = "0.9"
 default-features = false

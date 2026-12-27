@@ -1,20 +1,20 @@
 #![no_main]
 
-//! Fuzz target for the records of a server with AES-128-CBC and HMAC-SHA256.
+//! Fuzz target for the records of a server, or a client, with AES-128-CBC and HMAC-SHA256.
 //!
 //! After an honest handshake, the input makes records: honest ones, changed ones, and ones with a
-//! plaintext of its choice, which only a client with the keys can make. A second and simple
-//! implementation says which of them are right. The server has to come to the same result, and
+//! plaintext of its choice, which only a peer with the keys can make. A second and simple
+//! implementation says which of them are right. dimpl has to come to the same result, and
 //! give no other sign.
 
-#[path = "../../tests/cbc_client/mod.rs"]
-mod cbc_client;
+#[path = "../../tests/cbc_peer/mod.rs"]
+mod cbc_peer;
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use cbc_client::{APPLICATION_DATA, HEADER_LEN, IV_LEN, MAC_LEN, Offer, PSK_AES128_CBC_SHA256};
-use cbc_client::{Protection, connect, poll, record};
+use cbc_peer::{APPLICATION_DATA, HEADER_LEN, IV_LEN, MAC_LEN, Offer, PSK_AES128_CBC_SHA256};
+use cbc_peer::{Protection, accept, connect, poll, record};
 use dimpl::crypto::Dtls12CipherSuite;
 use dimpl::{Config, Dtls, PskResolver};
 use libfuzzer_sys::fuzz_target;
@@ -74,21 +74,30 @@ fuzz_target!(|data: &[u8]| {
     let mut input = Input(data);
     let mode = input.byte();
     let encrypt_then_mac = mode & 1 == 1;
+    let is_client = mode & 2 == 2;
     let config = Config::builder()
         .dangerously_set_rng_seed(7)
         .use_server_cookie(false)
-        .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CBC_SHA256])
-        .with_psk_server(None, Arc::new(FixedPsk))
-        .build()
-        .expect("config");
-    let now = Instant::now();
-    let mut server = Dtls::new_12_psk(Arc::new(config), now);
-    server.handle_timeout(now).expect("start");
-    let offer = Offer {
-        suites: &[PSK_AES128_CBC_SHA256],
-        encrypt_then_mac: encrypt_then_mac.then_some(&[]),
+        .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CBC_SHA256]);
+    let config = match is_client {
+        true => config.with_psk_client(b"device".to_vec(), Arc::new(FixedPsk)),
+        false => config.with_psk_server(None, Arc::new(FixedPsk)),
     };
-    let (session, _) = connect(&mut server, &offer, PSK).expect("a session");
+    let now = Instant::now();
+    let mut dtls = Dtls::new_12_psk(Arc::new(config.build().expect("config")), now);
+    dtls.set_active(is_client);
+    dtls.handle_timeout(now).expect("start");
+    let encrypt_then_mac_data = encrypt_then_mac.then_some(&[][..]);
+    let connected = if is_client {
+        accept(&mut dtls, encrypt_then_mac_data, PSK)
+    } else {
+        let offer = Offer {
+            suites: &[PSK_AES128_CBC_SHA256],
+            encrypt_then_mac: encrypt_then_mac_data,
+        };
+        connect(&mut dtls, &offer, PSK)
+    };
+    let (session, _) = connected.expect("a session");
     assert_eq!(session.hello.encrypt_then_mac, encrypt_then_mac);
     let ours = &session.ours;
 
@@ -130,20 +139,20 @@ fuzz_target!(|data: &[u8]| {
         if expected.is_some() {
             assert!(packet.len() >= HEADER_LEN + IV_LEN + MAC_LEN + 16);
         }
-        server.handle_packet(&packet).expect("no error");
-        let polled = poll(&mut server);
+        dtls.handle_packet(&packet).expect("no error");
+        let polled = poll(&mut dtls);
         assert!(polled.packets.is_empty() && !polled.connected && !polled.close_notify);
         assert_eq!(polled.data.first(), expected.as_ref());
         assert!(polled.data.len() <= 1);
         if expected.is_some() {
-            server.handle_packet(&packet).expect("no error");
-            assert!(poll(&mut server).data.is_empty(), "a replay");
+            dtls.handle_packet(&packet).expect("no error");
+            assert!(poll(&mut dtls).data.is_empty(), "a replay");
             seq += 1;
         }
 
         let answer = vec![kind; input.number() % 1200];
-        server.send_application_data(&answer).expect("send");
-        let sent = poll(&mut server).packets;
+        dtls.send_application_data(&answer).expect("send");
+        let sent = poll(&mut dtls).packets;
         assert_eq!(sent.len(), 1);
         assert_eq!(session.theirs.open(&sent[0]), answer);
     }

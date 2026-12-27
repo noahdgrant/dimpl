@@ -121,10 +121,9 @@ impl ClientHello {
             .iter()
             .any(|suite| suite.need_encrypt_then_mac());
         if need_etm {
-            // Add encrypt_then_mac extension (empty)
+            // Add encrypt_then_mac extension, which is empty (RFC 7366, section 2)
             let start_pos = buf.len();
-            buf.extend_from_slice(&[0x00]); // Empty extension data
-            ranges.push((ExtensionType::EncryptThenMac, start_pos, buf.len()));
+            ranges.push((ExtensionType::EncryptThenMac, start_pos, start_pos));
         }
 
         let start_pos = buf.len();

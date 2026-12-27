@@ -61,7 +61,7 @@ use nom::number::complete::{be_u8, be_u16};
 pub type CipherSuiteVec = ArrayVec<Dtls12CipherSuite, MAX_CIPHER_SUITES>;
 
 /// Those of `Dtls12CipherSuite::supported()`, and the two with CBC.
-const MAX_CIPHER_SUITES: usize =
+pub const MAX_CIPHER_SUITES: usize =
     Dtls12CipherSuite::supported().len() + if cfg!(feature = "cbc") { 2 } else { 0 };
 
 /// Supported TLS 1.2 cipher suites for DTLS.
@@ -83,11 +83,11 @@ impl Dtls12CipherSuite {
     /// ECDHE with PSK authentication, ChaCha20-Poly1305, SHA-256 (RFC 5489, RFC 7905).
     pub const ECDHE_PSK_CHACHA20_POLY1305_SHA256: Self = Self(0xCCAC);
 
-    /// ECDHE with ECDSA authentication, AES-128-CBC, HMAC-SHA256 (RFC 5289). Only for a server that
-    /// must have it: see [`ConfigBuilder::dtls12_cipher_suites`](crate::ConfigBuilder).
+    /// ECDHE with ECDSA authentication, AES-128-CBC, HMAC-SHA256 (RFC 5289). Only for a peer that
+    /// has nothing better: see [`ConfigBuilder::dtls12_cipher_suites`](crate::ConfigBuilder).
     #[cfg(feature = "cbc")]
     pub const ECDHE_ECDSA_AES128_CBC_SHA256: Self = Self(0xC023);
-    /// PSK with AES-128-CBC, HMAC-SHA256 (RFC 5487). Only for a server that must have it: see
+    /// PSK with AES-128-CBC, HMAC-SHA256 (RFC 5487). Only for a peer that has nothing better: see
     /// [`ConfigBuilder::dtls12_cipher_suites`](crate::ConfigBuilder).
     #[cfg(feature = "cbc")]
     pub const PSK_AES128_CBC_SHA256: Self = Self(0x00AE);
@@ -220,11 +220,7 @@ impl Dtls12CipherSuite {
     }
 
     fn need_encrypt_then_mac(&self) -> bool {
-        // We do not support and ciphers such as:
-        // ECDHE-RSA-AES128-SHA
-        // ECDHE-RSA-AES256-SHA
-        // DHE-RSA-AES128-SHA256
-        false
+        self.is_cbc()
     }
 
     /// The hash algorithm used by this cipher suite.

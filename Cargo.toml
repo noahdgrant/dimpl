@@ -37,7 +37,7 @@ rust-crypto = [
             "_crypto-common"
 ]
 
-# The DTLS 1.2 cipher suites with AES-128-CBC and HMAC-SHA256, for servers that must have them.
+# The DTLS 1.2 cipher suites with AES-128-CBC and HMAC-SHA256, for endpoints that must have them.
 # A config still has to name them. They use RustCrypto with every crypto provider.
 cbc = ["dep:aes", "dep:sha2"]
 
@@ -96,7 +96,7 @@ portable-atomic-util = { version = "0.2", default-features = false, features = [
 [dev-dependencies]
 openssl = { version = "0.10.80", features = ["vendored"] }
 libc = "0.2"
-# A client with CBC, for the tests of the server
+# A peer with CBC of our own, for the tests
 aes = { version = "0.9", default-features = false }
 hmac = { version = "0.13", default-features = false }
 sha2 = { version = "0.11", default-features = false }

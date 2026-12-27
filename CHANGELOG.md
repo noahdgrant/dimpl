@@ -7,8 +7,8 @@
   * New `ConfigBuilder::with_psk_server_name`: Server Name Indication for a client with only pre-shared keys
   * New `Dtls::poll_alert` and `PskClient::poll_alert`: each alert of the peer, also those that end nothing, and
     whether it was protected
-  * New `cbc` feature: `ECDHE_ECDSA_AES128_CBC_SHA256` and `PSK_AES128_CBC_SHA256` for DTLS 1.2 servers whose config
-    names them, with encrypt-then-MAC (RFC 7366) if the client offers it
+  * New `cbc` feature: `ECDHE_ECDSA_AES128_CBC_SHA256` and `PSK_AES128_CBC_SHA256` for DTLS 1.2 servers and clients
+    whose config names them, with encrypt-then-MAC (RFC 7366) if both sides have it
   * DTLS 1.2: a wrong signature in the handshake is answered with an alert (decrypt_error) and closes the session
   * `Credentials`: a raw public key that is not one or not that of the private key is refused, and private keys are
     wiped on drop; new provided `SigningKey::public_key`

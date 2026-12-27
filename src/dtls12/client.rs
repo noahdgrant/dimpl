@@ -28,11 +28,12 @@ use crate::dtls12::Server;
 use crate::dtls12::auth::{CertificateAuth, proof_alert};
 use crate::dtls12::context::AuthMode;
 use crate::dtls12::engine::Engine;
+use crate::dtls12::message::MAX_CIPHER_SUITES;
 use crate::dtls12::message::serialize_host_name;
 use crate::dtls12::message::{Body, CipherSuiteVec, ClientHello, ClientKeyExchange};
 use crate::dtls12::message::{ClientEcdhePskKeys, ClientPskKeys, ServerKeyExchangeParams};
 use crate::dtls12::message::{CompressionMethod, ContentType, Cookie, CurveType};
-use crate::dtls12::message::{DigitallySigned, Dtls12CipherSuite, SelectedTypes};
+use crate::dtls12::message::{DigitallySigned, SelectedTypes};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
 use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
 use crate::timer::HandshakeTimers;
@@ -551,7 +552,9 @@ impl State {
             .into());
         }
 
-        if !client.engine.is_cipher_suite_allowed(cs) {
+        // A hybrid ClientHello offers none with CBC, whatever the config names.
+        let is_offered = client.hybrid.is_none() || !cs.is_cbc();
+        if !is_offered || !client.engine.is_cipher_suite_allowed(cs) {
             return Err(Error::SecurityError(
                 crate::SecurityError::ServerSelectedDisallowedCipherSuite(cs),
             )
@@ -570,6 +573,16 @@ impl State {
         let extended_master_secret = extensions
             .iter()
             .any(|ext| ext.extension_type == ExtensionType::ExtendedMasterSecret);
+        #[cfg(feature = "cbc")]
+        {
+            // We offer it with each suite with CBC. Only those have it (RFC 7366, section 3).
+            let encrypt_then_mac = cs.is_cbc()
+                && extensions
+                    .iter()
+                    .any(|ext| ext.extension_type == ExtensionType::EncryptThenMac);
+            let crypto_context = client.engine.crypto_context_mut();
+            crypto_context.set_encrypt_then_mac(encrypt_then_mac);
+        }
         let profiles = server_hello.srtp_profiles();
         let config = client.engine.config();
         config.validate_use_srtp(profiles.is_some())?;
@@ -1402,14 +1415,13 @@ fn handshake_create_client_hello(
 ) -> Result<(), Error> {
     let client_version = ProtocolVersion::DTLS1_2;
 
-    // Get cipher suites from config that are compatible with our key, but none with CBC
+    // Get cipher suites from config that are compatible with our key. Those with CBC come last.
     let cipher_suites: CipherSuiteVec = engine
         .config()
         .dtls12_cipher_suites()
         .map(|cs| cs.suite())
         .filter(|suite| engine.crypto_context().is_cipher_suite_compatible(*suite))
-        .filter(|suite| !suite.is_cbc())
-        .take(Dtls12CipherSuite::supported().len())
+        .take(MAX_CIPHER_SUITES)
         .collect();
 
     #[cfg(feature = "cbc")]
@@ -1631,6 +1643,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::dtls12::message::Dtls12CipherSuite;
 
     fn psk_client() -> Client {
         let engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
@@ -1774,40 +1787,46 @@ mod tests {
         }
 
         let now = Instant::now();
-        let builder = || {
-            Config::builder()
-                .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
-                .srtp_profiles(&[])
-        };
-        let config = builder().with_psk_client(b"device".to_vec(), Arc::new(FixedPsk));
-        let mut client = Client::new_psk(Arc::new(config.build().expect("config")), now);
-        let config = builder().with_psk_server(None, Arc::new(FixedPsk));
-        let mut server = Server::new_psk(Arc::new(config.build().expect("config")), now);
-        client.handle_timeout(now).expect("start client");
-        server.handle_timeout(now).expect("start server");
+        for suite in [
+            Dtls12CipherSuite::PSK_AES128_CCM_8,
+            #[cfg(feature = "cbc")]
+            Dtls12CipherSuite::PSK_AES128_CBC_SHA256,
+        ] {
+            let builder = || {
+                Config::builder()
+                    .dtls12_cipher_suites(&[suite])
+                    .srtp_profiles(&[])
+            };
+            let config = builder().with_psk_client(b"device".to_vec(), Arc::new(FixedPsk));
+            let mut client = Client::new_psk(Arc::new(config.build().expect("config")), now);
+            let config = builder().with_psk_server(None, Arc::new(FixedPsk));
+            let mut server = Server::new_psk(Arc::new(config.build().expect("config")), now);
+            client.handle_timeout(now).expect("start client");
+            server.handle_timeout(now).expect("start server");
 
-        let mut result = Ok(());
-        while result.is_ok() && client.state != State::AwaitApplicationData {
-            for packet in packets(|buffer| length(client.poll_output(buffer))) {
-                server.handle_packet(&packet).expect("server takes it");
+            let mut result = Ok(());
+            while result.is_ok() && client.state != State::AwaitApplicationData {
+                for packet in packets(|buffer| length(client.poll_output(buffer))) {
+                    server.handle_packet(&packet).expect("server takes it");
+                }
+                if client.state == State::AwaitChangeCipherSpec {
+                    // One more message in what the client has seen
+                    client
+                        .engine
+                        .create_handshake(MessageType::Finished, |_, _| Ok(()))
+                        .expect("change the transcript");
+                }
+                for packet in packets(|buffer| length(server.poll_output(buffer))) {
+                    result = result.and_then(|()| client.handle_packet(&packet));
+                }
             }
-            if client.state == State::AwaitChangeCipherSpec {
-                // One more message in what the client has seen
-                client
-                    .engine
-                    .create_handshake(MessageType::Finished, |_, _| Ok(()))
-                    .expect("change the transcript");
-            }
-            for packet in packets(|buffer| length(server.poll_output(buffer))) {
-                result = result.and_then(|()| client.handle_packet(&packet));
-            }
+            assert_eq!(
+                result,
+                Err(Error::SecurityError(
+                    crate::SecurityError::ServerFinishedVerificationFailed
+                ))
+            );
         }
-        assert_eq!(
-            result,
-            Err(Error::SecurityError(
-                crate::SecurityError::ServerFinishedVerificationFailed
-            ))
-        );
     }
 
     /// A client that leaves out a part of its flight, and is right about all else.

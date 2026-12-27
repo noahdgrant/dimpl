@@ -69,16 +69,12 @@ pub enum Psk {
     },
 }
 
-/// The suites with CBC that the list of the application names. A client never has any.
+/// The suites with CBC that the list of the application names.
 #[cfg(feature = "cbc")]
 fn cbc_cipher_suites(
     named: Option<&Vec<Dtls12CipherSuite>>,
-    psk: Option<&Psk>,
 ) -> impl Iterator<Item = &'static dyn SupportedDtls12CipherSuite> + use<> {
-    let named = match psk {
-        Some(Psk::Client { .. }) => None,
-        _ => named.cloned(),
-    };
+    let named = named.cloned();
     let suites = crate::crypto::cbc::CIPHER_SUITES.iter().copied();
     suites.filter(move |cs| {
         named
@@ -299,7 +295,7 @@ impl Config {
     /// and inadvertently skipping certificate authentication.
     ///
     /// The suites with CBC of the `cbc` feature are only returned when the
-    /// filter names them, and come last. Only a server uses them.
+    /// filter names them, and come last.
     pub fn dtls12_cipher_suites(
         &self,
     ) -> impl Iterator<Item = &'static dyn SupportedDtls12CipherSuite> + '_ {
@@ -313,7 +309,7 @@ impl Config {
                     None => true,
                 });
         #[cfg(feature = "cbc")]
-        let suites = suites.chain(cbc_cipher_suites(filter, self.psk.as_ref()));
+        let suites = suites.chain(cbc_cipher_suites(filter));
         suites.filter(move |cs| has_psk || !cs.suite().is_psk())
     }
 
@@ -598,17 +594,25 @@ impl ConfigBuilder {
     /// # Suites with CBC
     ///
     /// The `cbc` feature adds `ECDHE_ECDSA_AES128_CBC_SHA256` and
-    /// `PSK_AES128_CBC_SHA256`, for a server that has to serve clients without
+    /// `PSK_AES128_CBC_SHA256`, for an endpoint that has to reach peers without
     /// anything better, as an LwM2M server does. They are off unless this list
     /// names them, because their design allows attacks that AEAD suites do not
     /// have (RFC 7457, section 2.4). `Dtls12CipherSuite::all()` has neither.
     ///
     /// - A server only chooses one if it has no other suite in common with the
     ///   client, wherever it is in this list.
-    /// - A client never offers one, and refuses a server that chooses one.
-    /// - If the client offers encrypt-then-MAC (RFC 7366) it is used. Then a
-    ///   forged record is refused before anything of it is decrypted.
-    /// - Otherwise the MAC does not cover the padding. A server that shows what
+    /// - A client offers them after all others, wherever they are in this list,
+    ///   and the server chooses. **A server that chooses one although it has
+    ///   better ones that the client offers cannot be told from one that has
+    ///   nothing else.** Nobody on the way can bring that about: a handshake
+    ///   whose hellos were changed fails (RFC 5246, section 7.4.9). So only
+    ///   name them for a client that has to reach such a server. Without that
+    ///   it refuses a server that chooses one.
+    /// - A client of [`Dtls::new_auto`](crate::Dtls::new_auto) never offers one.
+    /// - A client that offers them also offers encrypt-then-MAC (RFC 7366), and
+    ///   if both sides have it, it is used. Then a forged record is refused
+    ///   before anything of it is decrypted.
+    /// - Otherwise the MAC does not cover the padding. An endpoint that shows what
     ///   is wrong with a forged record, if only by how long it takes, then
     ///   gives away what is in other records. Here every wrong record is
     ///   dropped in silence. The code that checks padding and MAC is written with no
@@ -804,8 +808,7 @@ impl ConfigBuilder {
         #[cfg(feature = "cbc")]
         {
             let named = self.dtls12_cipher_suites.as_ref();
-            let cbc = cbc_cipher_suites(named, self.psk.as_ref())
-                .filter(|cs| has_psk || !cs.suite().is_psk());
+            let cbc = cbc_cipher_suites(named).filter(|cs| has_psk || !cs.suite().is_psk());
             let before = dtls12_suites.len();
             dtls12_suites.extend(cbc);
             if dtls12_suites.len() > before && self.mtu < CBC_MIN_MTU {

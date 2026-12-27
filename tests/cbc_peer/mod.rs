@@ -1,5 +1,5 @@
-//! A client with pre-shared keys and AES-128-CBC, which dimpl has none of. It can send records that
-//! no honest client would. The fuzz target `fuzz_cbc` uses it too.
+//! A client and a server with pre-shared keys and AES-128-CBC, which share no code with dimpl. They
+//! can send records that no honest peer would. The fuzz target `fuzz_cbc` uses them too.
 
 #![allow(dead_code)]
 
@@ -16,6 +16,7 @@ pub const ALERT: u8 = 21;
 pub const HANDSHAKE: u8 = 22;
 pub const APPLICATION_DATA: u8 = 23;
 
+const CLIENT_HELLO: u8 = 1;
 const SERVER_HELLO: u8 = 2;
 const ENCRYPT_THEN_MAC: u16 = 22;
 const EXTENDED_MASTER_SECRET: u16 = 23;
@@ -25,7 +26,7 @@ pub const IV_LEN: usize = 16;
 pub const MAC_LEN: usize = 32;
 const BLOCK_LEN: usize = 16;
 
-/// What the server gave to its application and to the network.
+/// What dimpl gave to its application and to the network.
 #[derive(Default)]
 pub struct Polled {
     pub packets: Vec<Vec<u8>>,
@@ -223,9 +224,9 @@ pub struct ServerHello {
 /// A session after the handshake, whose Finished had sequence number 0.
 pub struct Session {
     pub hello: ServerHello,
-    /// What protects what the client sends.
+    /// What protects what we send.
     pub ours: Protection,
-    /// What protects what the server sends.
+    /// What protects what dimpl sends.
     pub theirs: Protection,
 }
 
@@ -245,6 +246,12 @@ fn client_hello(random: &[u8; 32], offer: &Offer) -> Vec<u8> {
     body.extend(offer.suites.iter().flat_map(|suite| suite.to_be_bytes()));
     body.extend([1, 0]); // no compression
 
+    body.extend(extensions(offer.encrypt_then_mac));
+    message(CLIENT_HELLO, 0, &body)
+}
+
+/// The extensions of either hello, with their length.
+fn extensions(encrypt_then_mac: Option<&[u8]>) -> Vec<u8> {
     let mut extensions = Vec::new();
     let mut extension = |kind: u16, data: &[u8]| {
         extensions.extend(kind.to_be_bytes());
@@ -252,32 +259,85 @@ fn client_hello(random: &[u8; 32], offer: &Offer) -> Vec<u8> {
         extensions.extend(data);
     };
     extension(EXTENDED_MASTER_SECRET, &[]);
-    if let Some(data) = offer.encrypt_then_mac {
+    if let Some(data) = encrypt_then_mac {
         extension(ENCRYPT_THEN_MAC, data);
     }
-    body.extend((extensions.len() as u16).to_be_bytes());
-    body.extend(extensions);
-    message(1, 0, &body)
+    let mut out = (extensions.len() as u16).to_be_bytes().to_vec();
+    out.extend(extensions);
+    out
+}
+
+/// What the ClientHello of dimpl says.
+pub struct ClientHello {
+    random: [u8; 32],
+    pub suites: Vec<u16>,
+    pub encrypt_then_mac: bool,
+}
+
+pub fn read_client_hello(body: &[u8]) -> ClientHello {
+    let random = body[2..34].try_into().expect("random");
+    let after = |rest: &[u8], len: usize| rest[len..].to_vec();
+    let rest = after(body, 35 + usize::from(body[34])); // the session ID
+    let rest = after(&rest, 1 + usize::from(rest[0])); // the cookie
+    let len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+    let suites = rest[2..2 + len].as_chunks::<2>().0;
+    let rest = after(&rest, 2 + len);
+    let rest = after(&rest, 1 + usize::from(rest[0])); // the compression methods
+    ClientHello {
+        random,
+        suites: suites.iter().map(|two| u16::from_be_bytes(*two)).collect(),
+        encrypt_then_mac: has_encrypt_then_mac(&rest[2..]),
+    }
 }
 
 pub fn read_server_hello(body: &[u8]) -> ([u8; 32], ServerHello) {
     let random = body[2..34].try_into().expect("random");
     let rest = &body[35 + usize::from(body[34])..];
-    let mut hello = ServerHello {
+    let hello = ServerHello {
         suite: u16::from_be_bytes([rest[0], rest[1]]),
-        encrypt_then_mac: false,
+        encrypt_then_mac: has_encrypt_then_mac(&rest[5..]),
     };
-    let mut extensions = &rest[5..];
+    (random, hello)
+}
+
+fn has_encrypt_then_mac(mut extensions: &[u8]) -> bool {
+    let mut found = false;
     while !extensions.is_empty() {
         let kind = u16::from_be_bytes([extensions[0], extensions[1]]);
         let len = usize::from(u16::from_be_bytes([extensions[2], extensions[3]]));
         if kind == ENCRYPT_THEN_MAC {
             assert_eq!(len, 0, "the extension is empty");
-            hello.encrypt_then_mac = true;
+            found = true;
         }
         extensions = &extensions[4 + len..];
     }
-    (random, hello)
+    found
+}
+
+/// The master secret of a pre-shared key (RFC 4279, section 2, then RFC 7627, section 4).
+fn master_secret(psk: &[u8], transcript: &[u8]) -> Vec<u8> {
+    let len = (psk.len() as u16).to_be_bytes();
+    let premaster = [&len, &vec![0; psk.len()][..], &len, psk].concat();
+    let hash = Sha256::digest(transcript);
+    prf(&premaster, b"extended master secret", &hash, 48)
+}
+
+/// What protects the records of the client, and those of the server.
+fn protections(
+    master: &[u8],
+    server_random: [u8; 32],
+    client_random: [u8; 32],
+    encrypt_then_mac: bool,
+) -> (Protection, Protection) {
+    let seed = [server_random, client_random].concat();
+    let keys = prf(master, b"key expansion", &seed, 2 * (MAC_LEN + BLOCK_LEN));
+    let (mac_keys, keys) = keys.split_at(2 * MAC_LEN);
+    let protection = |i: usize| {
+        let mac_key = &mac_keys[i * MAC_LEN..][..MAC_LEN];
+        let key = &keys[i * BLOCK_LEN..][..BLOCK_LEN];
+        Protection::new(mac_key, key, encrypt_then_mac)
+    };
+    (protection(0), protection(1))
 }
 
 /// Do a handshake with a server that sends no cookie. `None` if the server does not like it.
@@ -310,22 +370,11 @@ pub fn connect(server: &mut Dtls, offer: &Offer, psk: &[u8]) -> Option<(Session,
     let key_exchange = message(16, 1, &key_exchange);
     transcript.extend(&key_exchange);
 
-    // RFC 4279, section 2, then RFC 7627, section 4
-    let len = (psk.len() as u16).to_be_bytes();
-    let premaster = [&len, &vec![0; psk.len()][..], &len, psk].concat();
+    let master = master_secret(psk, &transcript);
+    let etm = hello.encrypt_then_mac;
+    let (ours, theirs) = protections(&master, server_random, client_random, etm);
+
     let hash = Sha256::digest(&transcript);
-    let master = prf(&premaster, b"extended master secret", &hash, 48);
-
-    let seed = [server_random, client_random].concat();
-    let keys = prf(&master, b"key expansion", &seed, 2 * (MAC_LEN + BLOCK_LEN));
-    let (mac_keys, keys) = keys.split_at(2 * MAC_LEN);
-    let protection = |i: usize| {
-        let mac_key = &mac_keys[i * MAC_LEN..][..MAC_LEN];
-        let key = &keys[i * BLOCK_LEN..][..BLOCK_LEN];
-        Protection::new(mac_key, key, hello.encrypt_then_mac)
-    };
-    let (ours, theirs) = (protection(0), protection(1));
-
     let verify_data = prf(&master, b"client finished", &hash, 12);
     let finished = message(20, 2, &verify_data);
     transcript.extend(&finished);
@@ -351,5 +400,89 @@ pub fn connect(server: &mut Dtls, offer: &Offer, psk: &[u8]) -> Option<(Session,
         ours,
         theirs,
     };
+    Some((session, polled))
+}
+
+/// Answer a client that has started. Gives the session, and our Finished, which is not sent.
+/// `None` if the client does not go on after the ServerHello.
+///
+/// `encrypt_then_mac` is what is in that extension of the ServerHello, if it has it.
+pub fn begin_to_accept(
+    client: &mut Dtls,
+    encrypt_then_mac: Option<&[u8]>,
+    psk: &[u8],
+) -> Option<(Session, Vec<u8>)> {
+    let sent = records(&poll(client).packets);
+    let hello = &sent[0][HEADER_LEN..];
+    assert_eq!((sent.len(), hello[0]), (1, CLIENT_HELLO));
+    let offered = read_client_hello(&hello[12..]);
+    assert!(offered.suites.contains(&PSK_AES128_CBC_SHA256));
+    assert!(offered.encrypt_then_mac);
+    let mut transcript = hello.to_vec();
+
+    let server_random = [0x22; 32];
+    let mut body = vec![0xfe, 0xfd];
+    body.extend(server_random);
+    body.push(0); // no session ID
+    body.extend(PSK_AES128_CBC_SHA256.to_be_bytes());
+    body.push(0); // no compression
+    body.extend(extensions(encrypt_then_mac));
+    let server_hello = message(SERVER_HELLO, 0, &body);
+    let done = message(14, 1, &[]);
+    transcript.extend(&server_hello);
+    transcript.extend(&done);
+    let packet = [
+        record(HANDSHAKE, 0, 0, &server_hello),
+        record(HANDSHAKE, 0, 1, &done),
+    ];
+    client.handle_packet(&packet.concat()).ok()?;
+
+    let sent = records(&poll(client).packets);
+    if sent.is_empty() {
+        return None;
+    }
+    let [key_exchange, change, finished] = &sent[..] else {
+        panic!("{} records in the flight of the client", sent.len());
+    };
+    assert_eq!(change[0], CHANGE_CIPHER_SPEC);
+    transcript.extend(&key_exchange[HEADER_LEN..]);
+    let master = master_secret(psk, &transcript);
+    let etm = encrypt_then_mac.is_some();
+    let (theirs, ours) = protections(&master, server_random, offered.random, etm);
+    let finished = theirs.open(finished);
+    let hash = Sha256::digest(&transcript);
+    assert_eq!(
+        finished[12..],
+        prf(&master, b"client finished", &hash, 12),
+        "the client's Finished"
+    );
+    transcript.extend(&finished);
+
+    let hash = Sha256::digest(&transcript);
+    let verify_data = prf(&master, b"server finished", &hash, 12);
+    let session = Session {
+        hello: ServerHello {
+            suite: PSK_AES128_CBC_SHA256,
+            encrypt_then_mac: etm,
+        },
+        ours,
+        theirs,
+    };
+    Some((session, message(20, 2, &verify_data)))
+}
+
+/// Do a handshake with a client that has started. `None` if the client does not like it.
+pub fn accept(
+    client: &mut Dtls,
+    encrypt_then_mac: Option<&[u8]>,
+    psk: &[u8],
+) -> Option<(Session, Polled)> {
+    let (session, finished) = begin_to_accept(client, encrypt_then_mac, psk)?;
+    let packet = [
+        record(CHANGE_CIPHER_SPEC, 0, 2, &[1]),
+        session.ours.seal(HANDSHAKE, 0, &finished),
+    ];
+    client.handle_packet(&packet.concat()).ok()?;
+    let polled = poll(client);
     Some((session, polled))
 }
