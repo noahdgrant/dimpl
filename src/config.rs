@@ -27,9 +27,15 @@ pub trait PskResolver: Send + Sync + UnwindSafe + RefUnwindSafe {
     ///
     /// Returns the shared secret bytes, or `None` if the identity is unknown.
     ///
-    /// The client of a server is not told which it was: 100 ms after a Finished that does not fit
-    /// it gets the alert `decrypt_error`, as with a wrong key. A server that takes longer than that
-    /// to look up only one of the two still tells them apart.
+    /// The client of a server is not told which it was. For an unknown identity and for a wrong key
+    /// it gets the same alert, `decrypt_error`, when the next whole 100 ms have passed since its
+    /// ClientKeyExchange came. The time is that of the last `handle_timeout`, so call that with the
+    /// current time before each `handle_packet`.
+    ///
+    /// So the alert does not show how long this function took, if that and what the server computes
+    /// with the key are done within 100 ms. This function should still take equally long for a known
+    /// and an unknown identity: the caller does nothing else meanwhile, and how long it then takes to
+    /// answer something else can show the difference.
     fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>>;
 }
 

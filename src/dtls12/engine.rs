@@ -24,11 +24,12 @@ const MAX_DEFRAGMENT_PACKETS: usize = 50;
 /// rest is margin.
 const MAX_HANDSHAKE_SEQ_AHEAD: u16 = 8;
 
-/// How long a server waits before it tells a client that its Finished does not fit the pre-shared
-/// key. It is much longer than all it computes for the client, so that the alert does not tell by
-/// its time whether the identity was known: that takes the resolver another time than an unknown
-/// one. It also lets the right Finished arrive after one that somebody has forged.
-const DECRYPT_ERROR_DELAY: Duration = Duration::from_millis(100);
+/// A server tells a client that its Finished does not fit the pre-shared key only when a whole number
+/// of these has passed since the ClientKeyExchange came. The resolver runs in between, and may take
+/// another time for an identity that it knows. That does not show in the time of the alert as long as
+/// the resolver, and what the server computes with the key, are done within one step. It also lets the
+/// right Finished arrive after one that somebody has forged.
+const DECRYPT_ERROR_STEP: Duration = Duration::from_millis(100);
 
 /// Of RFC 5246, section 7.2.
 const DECRYPT_ERROR: u8 = 51;
@@ -132,6 +133,10 @@ pub struct Engine {
     /// Alerts of the peer that the application has not taken.
     alerts: AlertQueue,
 
+    /// When the ClientKeyExchange of a client with a pre-shared key came, before its key was looked
+    /// for. `None` in all other handshakes.
+    psk_lookup_began: Option<Instant>,
+
     /// When to send `decrypt_error` to a client with a pre-shared key. Unarmed
     /// once a Finished could not be decrypted, and armed when polled for output.
     decrypt_error_timeout: Timeout,
@@ -186,6 +191,7 @@ impl Engine {
             close_notify_received: false,
             close_notify_reported: false,
             alerts: AlertQueue::default(),
+            psk_lookup_began: None,
             decrypt_error_timeout: Timeout::Disabled,
         }
     }
@@ -536,6 +542,11 @@ impl Engine {
         Ok(())
     }
 
+    /// A server is about to look for the key of a client, whose ClientKeyExchange came at this time.
+    pub fn note_psk_lookup(&mut self, now: Instant) {
+        self.psk_lookup_began = Some(now);
+    }
+
     /// Tell a client that its Finished does not fit the pre-shared key: RFC 7925, section 6, and RFC
     /// 4279, section 2. It is the same for an identity that nobody knows and for a wrong key.
     ///
@@ -586,8 +597,14 @@ impl Engine {
             return Output::CloseNotify;
         }
 
-        if self.decrypt_error_timeout == Timeout::Unarmed {
-            self.decrypt_error_timeout = Timeout::Armed(deadline(now, DECRYPT_ERROR_DELAY));
+        if self.decrypt_error_timeout == Timeout::Unarmed
+            && let Some(began) = self.psk_lookup_began
+        {
+            let step = DECRYPT_ERROR_STEP.as_nanos();
+            let into_step = now.saturating_duration_since(began).as_nanos() % step;
+            // Less than a step, which is far less than 2^64 nanoseconds.
+            let left = Duration::from_nanos((step - into_step) as u64);
+            self.decrypt_error_timeout = Timeout::Armed(deadline(now, left));
         }
 
         let next_timeout = self.poll_timeout(now);
@@ -1615,10 +1632,9 @@ impl RecordHandler for Engine {
         // Until the client has proved that it has the key, this is what a Finished with another key
         // looks like. Data can be of the session that the client had before.
         if content_type == ContentType::Handshake
-            && !self.is_client
+            && self.psk_lookup_began.is_some()
             && !self.release_app_data
             && self.decrypt_error_timeout == Timeout::Disabled
-            && self.cipher_suite.is_some_and(|suite| suite.is_psk())
         {
             self.decrypt_error_timeout = Timeout::Unarmed;
         }

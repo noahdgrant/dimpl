@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dimpl::SecurityError;
 use dimpl::certificate::generate_self_signed_certificate;
@@ -646,6 +646,38 @@ struct OnePsk;
 impl PskResolver for OnePsk {
     fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {
         (identity == b"device").then(|| b"0123456789abcdef".to_vec())
+    }
+}
+
+/// `decrypt_error` for a Finished is about pre-shared keys. Without them the server can say what is
+/// wrong with what the client shows, and nothing about a Finished that anyone can have forged.
+#[test]
+fn without_a_pre_shared_key_a_forged_finished_gets_no_alert() {
+    let (own, peer) = (Identity::new(), Identity::new());
+    for shown in [RawPublicKey, X509] {
+        let mut client = endpoint(own.credentials(&[shown], &peer).0, true);
+        let mut server = endpoint(peer.credentials(&[shown], &own).0, false);
+        let mut forged = 0;
+        let outcome = tampered_handshake(&mut client, &mut server, |from_server, packet| {
+            // The record with the Finished is the last one, and the only one that is encrypted
+            let mut at = 0;
+            while !from_server && at < packet.len() {
+                let length = usize::from(u16::from_be_bytes([packet[at + 11], packet[at + 12]]));
+                if packet[at + 3..at + 5] == [0, 1] {
+                    packet[at + 12 + length] ^= 1;
+                    forged += 1;
+                }
+                at += 13 + length;
+            }
+        });
+        assert_eq!(forged, 1);
+        assert!(!outcome.server.connected);
+        assert_eq!(outcome.server_error, None);
+        let later = Instant::now() + Duration::from_millis(200);
+        server.handle_timeout(later).unwrap();
+        for packet in drain_outputs(&mut server).packets {
+            assert_ne!(packet[0], 21);
+        }
     }
 }
 

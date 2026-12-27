@@ -376,8 +376,8 @@ impl State {
             unreachable!()
         };
 
-        // Enforce DTLS1.2
-        if ch.client_version != ProtocolVersion::DTLS1_2 {
+        // A client with a higher version gets 1.2 (RFC 5246, appendix E.1). The numbers go down.
+        if ch.client_version.as_u16() > ProtocolVersion::DTLS1_2.as_u16() {
             return Err(
                 Error::SecurityError(crate::SecurityError::UnsupportedClientVersion(
                     ch.client_version,
@@ -1601,6 +1601,7 @@ fn select_certificate_request_sig_algs(
 /// identically to a valid-identity flow (no timing oracle) and the Finished MAC
 /// is guaranteed to mismatch — not merely likely to.
 fn resolve_psk(server: &mut Server, identity_range: Range<usize>) -> Result<Vec<u8>, Error> {
+    server.engine.note_psk_lookup(server.last_now);
     let identity = &server.defragment_buffer[identity_range];
     trace!("PSK identity ({} bytes)", identity.len());
 

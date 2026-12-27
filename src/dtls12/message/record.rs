@@ -51,19 +51,22 @@ impl DTLSRecord {
         // Accept DTLS 1.0 or 1.2 in record layer per RFC 6347
         // DTLS 1.0 (0xFEFF) is often used in record layer during handshake for compatibility
         // The actual protocol version is negotiated in the handshake messages
+        let after_version = input;
+        let (input, epoch) = be_u16(input)?; // u16
+        // A ClientHello can have any minor version there (RFC 5246, appendix E.1).
+        let may_be_hello = epoch == 0 && content_type == ContentType::Handshake;
         match version {
             ProtocolVersion::DTLS1_0 | ProtocolVersion::DTLS1_2 => {
                 // Valid DTLS versions for record layer
             }
+            _ if may_be_hello && version.as_u16() >> 8 == 0xFE => {}
             _ => {
                 return Err(Err::Failure(nom::error::Error::new(
-                    input,
+                    after_version,
                     nom::error::ErrorKind::Tag,
                 )));
             }
         }
-
-        let (input, epoch) = be_u16(input)?; // u16
 
         // Epoch 0 records are plaintext in DTLS 1.2. Reject plaintext
         // ApplicationData before record protection is active, and only accept

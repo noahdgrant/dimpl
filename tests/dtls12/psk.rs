@@ -237,7 +237,7 @@ fn application_data_roundtrip(suite: Dtls12CipherSuite) {
     );
 }
 
-/// The server waits this long before it refuses a client.
+/// The server refuses a client when a whole number of these has passed since its key exchange.
 const REFUSAL_DELAY: Duration = Duration::from_millis(100);
 /// A fatal decrypt_error.
 const DECRYPT_ERROR: [u8; 2] = [2, 51];
@@ -341,6 +341,88 @@ fn an_unknown_identity_and_a_wrong_key_get_the_same_alert_at_the_same_time() {
             assert!(end > now + Duration::from_secs(10));
             assert!(matches!(server.handle_timeout(end), Err(Error::Timeout(_))));
         }
+    }
+}
+
+/// What takes the server long before it gets the Finished does not show, if it is less than a step.
+#[test]
+fn the_time_of_the_alert_counts_from_the_key_exchange() {
+    let ms = Duration::from_millis;
+    for suite in PSK_SUITES {
+        for (finished_after, told_after) in [(0, 100), (30, 100), (99, 100), (100, 200), (250, 300)]
+        {
+            let start = Instant::now();
+            let (mut client, mut server) = endpoints(suite, PSK_IDENTITY, b"wrong", start);
+            let flight = last_flight(&mut client, &mut server);
+            let (plain, finished) = split_finished(&flight);
+            // Not from the start of the handshake
+            let start = start + ms(77);
+            server.handle_timeout(start).unwrap();
+            server.handle_packet(plain).unwrap();
+            assert!(drain_outputs(&mut server).packets.is_empty());
+            server.handle_timeout(start + ms(finished_after)).unwrap();
+            server.handle_packet(finished).unwrap();
+            let output = drain_outputs(&mut server);
+            assert!(output.packets.is_empty());
+            assert_eq!(output.timeout, Some(start + ms(told_after)));
+            server.handle_timeout(start + ms(told_after)).unwrap();
+            let told = alerts(&drain_outputs(&mut server).packets);
+            assert_eq!(told, [DECRYPT_ERROR]);
+        }
+    }
+}
+
+#[test]
+fn a_forged_finished_in_a_session_gets_no_alert() {
+    for suite in PSK_SUITES {
+        let start = Instant::now();
+        let (mut client, mut server) = endpoints(suite, PSK_IDENTITY, PSK_KEY, start);
+        let flight = last_flight(&mut client, &mut server);
+        let (_, finished) = split_finished(&flight);
+        server.handle_packet(&flight).unwrap();
+        assert!(drain_outputs(&mut server).connected);
+        let mut forged = finished.to_vec();
+        // With a number that the server has not seen
+        forged[10] = 9;
+        server.handle_packet(&forged).unwrap();
+        assert!(drain_outputs(&mut server).packets.is_empty());
+        server.handle_timeout(start + REFUSAL_DELAY).unwrap();
+        assert!(drain_outputs(&mut server).packets.is_empty());
+    }
+}
+
+/// The same datagram, from a client whose version is this one.
+fn of_version(hello: &[u8], version: [u8; 2]) -> Vec<u8> {
+    let mut hello = hello.to_vec();
+    for at in [1, 25] {
+        hello[at..at + 2].copy_from_slice(&version);
+    }
+    hello
+}
+
+#[test]
+fn a_client_with_a_higher_version_gets_1_2() {
+    // An older one does not
+    for (version, taken) in [
+        ([0xfe, 0xfc], true),
+        ([0xfe, 0], true),
+        ([0xfe, 0xff], false),
+    ] {
+        let now = Instant::now();
+        let suite = PSK_SUITES[0];
+        let (mut client, mut server) = endpoints(suite, PSK_IDENTITY, PSK_KEY, now);
+        let hello = of_version(&drain_outputs(&mut client).packets[0], version);
+        let result = server.handle_packet(&hello);
+        assert_eq!(result.is_ok(), taken, "{result:?}");
+        if !taken {
+            continue;
+        }
+        deliver_packets(&drain_outputs(&mut server).packets, &mut client);
+        let hello = of_version(&drain_outputs(&mut client).packets[0], version);
+        server.handle_packet(&hello).unwrap();
+        let answer = drain_outputs(&mut server).packets.remove(0);
+        // A ServerHello with DTLS 1.2
+        assert_eq!((answer[13], &answer[25..27]), (2, &[0xfe, 0xfd][..]));
     }
 }
 
