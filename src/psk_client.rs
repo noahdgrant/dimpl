@@ -1,7 +1,7 @@
 use core::fmt;
 
 use crate::dtls12::Client;
-use crate::{Arc, Config, Error, Instant, Output};
+use crate::{Arc, Config, Error, Instant, Output, ReceivedAlert};
 
 /// Sans-IO DTLS 1.2 client that only uses pre-shared keys.
 ///
@@ -49,6 +49,13 @@ impl PskClient {
     /// See [`Dtls::poll_output`](crate::Dtls::poll_output).
     pub fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Output<'a> {
         self.client.poll_output(buf)
+    }
+
+    /// Take the oldest alert of the server that nobody has taken.
+    ///
+    /// See [`Dtls::poll_alert`](crate::Dtls::poll_alert).
+    pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
+        self.client.poll_alert()
     }
 
     /// Handle time-based events such as retransmission timers.

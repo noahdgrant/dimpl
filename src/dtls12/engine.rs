@@ -3,6 +3,7 @@ use core::mem;
 
 use super::queue::{QueueRx, QueueTx};
 use crate::Instant;
+use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool, TmpBuf};
 use crate::crypto::{Aad, Iv, Nonce};
 use crate::dtls12::context::{AuthMode, CryptoContext};
@@ -117,6 +118,9 @@ pub struct Engine {
 
     /// Whether [`Output::CloseNotify`] has already been emitted.
     close_notify_reported: bool,
+
+    /// Alerts of the peer that the application has not taken.
+    alerts: AlertQueue,
 }
 
 #[derive(Debug)]
@@ -167,6 +171,7 @@ impl Engine {
             peer_handshake_confirmed: false,
             close_notify_received: false,
             close_notify_reported: false,
+            alerts: AlertQueue::default(),
         }
     }
 
@@ -1127,6 +1132,11 @@ impl Engine {
         self.release_app_data = true;
     }
 
+    /// Take the oldest alert of the peer that nobody has taken.
+    pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
+        self.alerts.pop()
+    }
+
     /// Whether a close_notify alert has been received from the peer.
     pub fn close_notify_received(&self) -> bool {
         self.close_notify_received
@@ -1454,7 +1464,17 @@ impl RecordHandler for Engine {
         }
 
         if record.record().content_type == ContentType::Alert {
-            if epoch == 0 {
+            // Until there are keys, one of epoch 1 is still ciphertext.
+            let is_protected = epoch != 0;
+            if !is_protected || self.peer_encryption_enabled {
+                let fragment = record.record().fragment(record.buffer());
+                if let [level, description, ..] = *fragment {
+                    self.alerts
+                        .push(ReceivedAlert::new(level, description, is_protected));
+                }
+            }
+
+            if !is_protected {
                 if self.peer_encryption_enabled {
                     // Post-handshake: epoch 0 alerts are unauthenticated, discard.
                     self.push_buffer(record.into_buffer());

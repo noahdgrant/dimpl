@@ -22,6 +22,7 @@ use arrayvec::ArrayVec;
 use subtle::ConstantTimeEq;
 
 use crate::Instant;
+use crate::alert::ReceivedAlert;
 use crate::buffer::{Buf, ToBuf};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Client;
@@ -233,6 +234,10 @@ impl Server {
             Ok(()) => Ok(()),
             Err(e) => e.into_public_error().map_or(Ok(()), Err),
         }
+    }
+
+    pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
+        self.engine.poll_alert()
     }
 
     pub fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Output<'a> {

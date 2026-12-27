@@ -110,6 +110,8 @@
 //! - `ApplicationData(&[u8])`: plaintext received from peer
 //! - `CloseNotify`: peer sent a `close_notify` alert (graceful shutdown)
 //!
+//! `Dtls::poll_alert` gives the alerts of the peer, also those that end nothing.
+//!
 //! # Error handling
 //!
 //! Every `Error` returned by the public API
@@ -336,6 +338,9 @@ pub use error::{
 
 mod config;
 pub use config::{Config, ConfigBuilder, Psk, PskResolver};
+
+mod alert;
+pub use alert::ReceivedAlert;
 
 mod credentials;
 pub use credentials::{CertificateType, Credentials, PeerRejected, PeerVerifier};
@@ -964,6 +969,28 @@ impl Dtls {
             Inner::Client13(client) => client.poll_output(buf),
             Inner::Server13(server) => server.poll_output(buf),
             Inner::ClientPending(cp) => cp.poll_output(buf),
+        }
+    }
+
+    /// Take the oldest alert of the peer that nobody has taken, if there is one.
+    ///
+    /// Every alert that arrives is here, also one that ends nothing: a warning, or one that is not
+    /// protected although it should be, which is otherwise ignored. One that ends the connection
+    /// is here too, after the error or [`Output::CloseNotify`] that says so. Calling this is
+    /// optional. It changes nothing else.
+    ///
+    /// Anyone can send alerts that are not protected, so only the last 8 alerts are kept. Protected
+    /// ones do not make way for others. [`ReceivedAlert::is_protected`] tells them apart.
+    ///
+    /// With [`Dtls::new_auto`], a client has none until it knows the version, and a server that falls
+    /// back to DTLS 1.2 can give one from before that twice.
+    pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
+        match self.inner.as_mut()? {
+            Inner::Client12(client) => client.poll_alert(),
+            Inner::Server12(server) => server.poll_alert(),
+            Inner::Client13(client) => client.poll_alert(),
+            Inner::Server13(server) => server.poll_alert(),
+            Inner::ClientPending(_) => None,
         }
     }
 

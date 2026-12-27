@@ -1,5 +1,7 @@
 # Unreleased
 
+  * New `Dtls::poll_alert` and `PskClient::poll_alert`: each alert of the peer, also those that end nothing, and
+    whether it was protected
   * New `cbc` feature: `ECDHE_ECDSA_AES128_CBC_SHA256` and `PSK_AES128_CBC_SHA256` for DTLS 1.2 servers whose config
     names them, with encrypt-then-MAC (RFC 7366) if the client offers it
   * DTLS 1.2: a wrong signature in the handshake is answered with an alert (decrypt_error) and closes the session

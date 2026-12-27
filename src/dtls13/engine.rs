@@ -7,6 +7,7 @@ use arrayvec::ArrayVec;
 
 use super::queue::{QueueRx, QueueTx};
 use crate::Instant;
+use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool, TmpBuf};
 use crate::crypto::Aad;
 use crate::crypto::Cipher;
@@ -172,6 +173,9 @@ pub struct Engine {
 
     /// Whether [`Output::CloseNotify`] has already been emitted.
     close_notify_reported: bool,
+
+    /// Alerts of the peer that the application has not taken.
+    alerts: AlertQueue,
 }
 
 struct EpochKeys {
@@ -262,6 +266,7 @@ impl Engine {
             key_update_in_flight: false,
             close_notify_sequence: None,
             close_notify_reported: false,
+            alerts: AlertQueue::default(),
         }
     }
 
@@ -1402,6 +1407,11 @@ impl Engine {
         self.timers.finish_handshake();
     }
 
+    /// Take the oldest alert of the peer that nobody has taken.
+    pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
+        self.alerts.pop()
+    }
+
     /// Whether a close_notify alert has been received from the peer.
     pub fn close_notify_received(&self) -> bool {
         self.close_notify_sequence.is_some()
@@ -2528,6 +2538,14 @@ impl RecordHandler for Engine {
         }
 
         let epoch = record.record().sequence.epoch;
+        if record.record().content_type == ContentType::Alert {
+            let fragment = record.record().fragment(record.buffer());
+            if let [level, description, ..] = *fragment {
+                self.alerts
+                    .push(ReceivedAlert::new(level, description, epoch != 0));
+            }
+        }
+
         if epoch == 0
             && self.peer_encryption_enabled
             && record.record().content_type == ContentType::Handshake

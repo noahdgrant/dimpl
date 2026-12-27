@@ -193,6 +193,10 @@ fuzz_target!(|data: &[u8]| {
                 client.handle_timeout(now)
             }
         };
+        // Only the server has the keys, and it never ends the connection.
+        while let Some(alert) = client.poll_alert() {
+            assert!(!alert.is_protected());
+        }
         if result.is_err() {
             return;
         }

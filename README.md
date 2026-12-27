@@ -117,6 +117,8 @@ references into your provided buffer:
 - `ApplicationData(&[u8])`: plaintext received from peer
 - `CloseNotify`: peer sent a `close_notify` alert (graceful shutdown)
 
+`Dtls::poll_alert` gives the alerts of the peer, also those that end nothing.
+
 ## Error handling
 
 Every `Error` returned by the public API
