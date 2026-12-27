@@ -5,7 +5,7 @@ permissions:
 on:
   push:
     # The branches of this fork, where nobody opens a pull request.
-    branches: ["main", "lwm2m", "psk-client", "keys-and-certificates", "cbc-suites"]
+    branches: ["main", "lwm2m", "psk-client", "keys-and-certificates", "cbc-suites", "plain-alerts"]
   pull_request:
 
 concurrency:
