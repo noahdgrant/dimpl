@@ -1805,7 +1805,11 @@ mod tests {
             server.handle_timeout(now).expect("start server");
 
             let mut result = Ok(());
-            while result.is_ok() && client.state != State::AwaitApplicationData {
+            // Three round trips are enough. A client that still waits after more fails the test.
+            for _ in 0..8 {
+                if result.is_err() {
+                    break;
+                }
                 for packet in packets(|buffer| length(client.poll_output(buffer))) {
                     server.handle_packet(&packet).expect("server takes it");
                 }
