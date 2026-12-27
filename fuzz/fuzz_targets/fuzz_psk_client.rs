@@ -26,7 +26,7 @@ impl PskResolver for FixedPsk {
 }
 
 struct Configs {
-    /// With little memory, and with the default.
+    /// With little memory and no end by a forged alert, and with the defaults.
     clients: [Arc<Config>; 2],
     server: Arc<Config>,
 }
@@ -47,7 +47,11 @@ fn configs() -> Configs {
     let server = builder().with_psk_server(Some(b"hint".to_vec()), Arc::new(FixedPsk));
     Configs {
         clients: [
-            client(builder().max_queue_rx_bytes(2048)),
+            client(
+                builder()
+                    .max_queue_rx_bytes(2048)
+                    .ignore_unprotected_alerts(true),
+            ),
             client(builder()),
         ],
         server: Arc::new(server.build().expect("server config")),

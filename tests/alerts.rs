@@ -9,7 +9,10 @@ use dimpl::crypto::{
     Aad, Buf, Cipher, CryptoProvider, Dtls12CipherSuite, HashAlgorithm, Nonce,
     SupportedDtls12CipherSuite, TmpBuf,
 };
-use dimpl::{Config, CryptoError, Dtls, Error, Output, PskResolver, ReceivedAlert, SecurityError};
+use dimpl::{
+    Config, ConfigBuilder, CryptoError, Dtls, Error, Output, PskResolver, ReceivedAlert,
+    SecurityError,
+};
 
 struct FixedPsk;
 
@@ -74,8 +77,13 @@ fn provider() -> CryptoProvider {
 
 /// A client and a server of DTLS 1.2.
 fn endpoints(now: Instant) -> [Dtls; 2] {
+    endpoints_with(Config::builder, now)
+}
+
+/// The same, with more in their configuration.
+fn endpoints_with(builder: fn() -> ConfigBuilder, now: Instant) -> [Dtls; 2] {
     let config = || {
-        Config::builder()
+        builder()
             .with_crypto_provider(provider())
             .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
     };
@@ -243,6 +251,81 @@ fn a_flood_of_forged_alerts_keeps_the_last_and_the_protected_ones() {
     let mut expected = vec![(1, 90, true)];
     expected.extend((193..200).map(|description| (2, description, false)));
     assert_eq!(alerts(&mut endpoints[0]), expected);
+}
+
+fn ignoring() -> ConfigBuilder {
+    Config::builder().ignore_unprotected_alerts(true)
+}
+
+/// Completes a handshake in which somebody has forged alerts before each datagram, and in it.
+fn connect_among_forged_alerts(endpoints: &mut [Dtls; 2]) {
+    // Of all kinds that could end something.
+    let forged = [[2, 40], [1, 0], [2, 0]].map(|alert| plain(9, &alert));
+    let mut connected = [false; 2];
+    let mut reported = [0; 2];
+    for _ in 0..10 {
+        for from in [0, 1] {
+            let (packets, is_connected) = drain(&mut endpoints[from]);
+            connected[from] |= is_connected;
+            let receiver = &mut endpoints[1 - from];
+            for packet in packets {
+                for alert in &forged {
+                    receiver.handle_packet(alert).expect("ignore it");
+                }
+                let packet = [&*plain(9, &[2, 41]), &*packet, &*plain(9, &[2, 42])].concat();
+                receiver.handle_packet(&packet).expect("take the rest");
+                let expected = [(2, 40), (1, 0), (2, 0), (2, 41), (2, 42)];
+                let expected = expected.map(|(level, description)| (level, description, false));
+                assert_eq!(alerts(receiver), expected);
+                reported[1 - from] += 1;
+            }
+        }
+    }
+    assert_eq!(connected, [true; 2]);
+    assert!(reported.iter().all(|datagrams| *datagrams > 1));
+}
+
+#[test]
+fn unprotected_alerts_end_no_handshake_that_ignores_them() {
+    let mut endpoints = endpoints_with(ignoring, Instant::now());
+    connect_among_forged_alerts(&mut endpoints);
+    // The setting is not for protected ones.
+    let packet = protected(&mut endpoints[1], [2, 80]);
+    assert_eq!(endpoints[0].handle_packet(&packet), fatal(80));
+}
+
+#[test]
+fn a_flood_of_unprotected_alerts_in_a_handshake_keeps_the_last() {
+    let mut endpoints = endpoints_with(ignoring, Instant::now());
+    for record_seq in 0..200 {
+        endpoints[0]
+            .handle_packet(&plain(record_seq, &[2, record_seq]))
+            .expect("ignore it");
+    }
+    let expected = Vec::from_iter((192..200).map(|description| (2, description, false)));
+    assert_eq!(alerts(&mut endpoints[0]), expected);
+    connect(&mut endpoints);
+}
+
+#[cfg(feature = "rcgen")]
+#[test]
+fn unprotected_alerts_end_no_dtls13_handshake_that_ignores_them() {
+    let now = Instant::now();
+    let mut endpoints = [true, false].map(|is_client| {
+        let certificate = dimpl::certificate::generate_self_signed_certificate();
+        let config = Arc::new(ignoring().build().expect("config"));
+        let mut endpoint = Dtls::new_13(config, certificate.expect("certificate"), now);
+        endpoint.set_active(is_client);
+        endpoint.handle_timeout(now).expect("start");
+        endpoint
+    });
+    connect_among_forged_alerts(&mut endpoints);
+    let [client, server] = &mut endpoints;
+    client.close().expect("close");
+    for packet in drain(client).0 {
+        server.handle_packet(&packet).expect("take");
+    }
+    assert_eq!(alerts(server), [(1, 0, true)]);
 }
 
 #[cfg(feature = "rcgen")]

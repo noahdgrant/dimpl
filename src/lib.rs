@@ -112,7 +112,8 @@
 //! - `ApplicationData(&[u8])`: plaintext received from peer
 //! - `CloseNotify`: peer sent a `close_notify` alert (graceful shutdown)
 //!
-//! `Dtls::poll_alert` gives the alerts of the peer, also those that end nothing.
+//! `Dtls::poll_alert` gives the alerts of the peer, also those that end nothing. With
+//! `ConfigBuilder::ignore_unprotected_alerts` those that anyone can forge end no handshake.
 //!
 //! # Error handling
 //!
@@ -980,7 +981,8 @@ impl Dtls {
     /// Every alert that arrives is here, also one that ends nothing: a warning, or one that is not
     /// protected although it should be, which is otherwise ignored. One that ends the connection
     /// is here too, after the error or [`Output::CloseNotify`] that says so. Calling this is
-    /// optional. It changes nothing else.
+    /// optional. It changes nothing else. With [`ConfigBuilder::ignore_unprotected_alerts`] the
+    /// alerts that are not protected end nothing, and the application decides on them here.
     ///
     /// Anyone can send alerts that are not protected, so only the last 8 alerts are kept. Protected
     /// ones do not make way for others. [`ReceivedAlert::is_protected`] tells them apart.

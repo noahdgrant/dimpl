@@ -1,5 +1,8 @@
 # Unreleased
 
+  * New `ConfigBuilder::ignore_unprotected_alerts`: the handshake goes on after an alert that anyone can forge,
+    which `poll_alert` still gives, so that the application decides
+  * DTLS 1.2: an unprotected alert behind protected records no longer has the whole datagram dropped
   * DTLS 1.2: a server tells a client with a wrong pre-shared key, or an unknown identity, with the alert
     decrypt_error (RFC 7925). The handshake goes on until its time is over, as the Finished may be forged
   * DTLS 1.2: a server takes a client that offers a higher version than 1.2, and answers with 1.2

@@ -1539,8 +1539,9 @@ impl RecordHandler for Engine {
             }
 
             if !is_protected {
-                if self.peer_encryption_enabled {
-                    // Post-handshake: epoch 0 alerts are unauthenticated, discard.
+                if self.peer_encryption_enabled || self.config.ignore_unprotected_alerts() {
+                    // Epoch 0 alerts are unauthenticated. Post-handshake they are always
+                    // discarded, and before it the application can want that too.
                     self.push_buffer(record.into_buffer());
                     return Ok(None);
                 }

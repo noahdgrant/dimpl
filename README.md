@@ -119,7 +119,8 @@ references into your provided buffer:
 - `ApplicationData(&[u8])`: plaintext received from peer
 - `CloseNotify`: peer sent a `close_notify` alert (graceful shutdown)
 
-`Dtls::poll_alert` gives the alerts of the peer, also those that end nothing.
+`Dtls::poll_alert` gives the alerts of the peer, also those that end nothing. With
+`ConfigBuilder::ignore_unprotected_alerts` those that anyone can forge end no handshake.
 
 ## Error handling
 

@@ -177,6 +177,11 @@ impl Records {
         for record in records {
             let header = record.record();
             let epoch = header.sequence.epoch;
+            // An unprotected alert is acted on or discarded at once and never queued,
+            // so it can be anywhere.
+            if header.content_type == ContentType::Alert && epoch == 0 {
+                continue;
+            }
             // After peer encryption is enabled, late plaintext records are
             // discarded separately and may trail authenticated application data.
             if !peer_encryption_enabled && epoch < previous_epoch {
@@ -815,6 +820,19 @@ mod tests {
             assert_eq!(handler.classify_calls, 0);
             assert_eq!(handler.buffers_returned, handler.buffers_acquired);
         }
+    }
+
+    #[test]
+    fn an_unprotected_alert_can_be_anywhere_in_a_datagram() {
+        let mut packet = build_record(ContentType::ChangeCipherSpec, 0, 1, &[1]);
+        packet.extend(build_record(ContentType::Handshake, 1, 0, &[0; 16]));
+        packet.extend(build_record(ContentType::Alert, 0, 2, &[2, 40]));
+        let mut handler = TestHandler::default();
+        let incoming = Incoming::parse_packet(&packet, &mut handler)
+            .expect("the alert is not out of order")
+            .expect("the other records remain");
+        assert_eq!(handler.dropped_alerts, 1);
+        assert_eq!(incoming.records().len(), 2);
     }
 
     #[test]

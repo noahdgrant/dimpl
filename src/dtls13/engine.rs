@@ -2581,6 +2581,14 @@ impl RecordHandler for Engine {
             return Ok(None);
         }
 
+        if epoch == 0
+            && record.record().content_type == ContentType::Alert
+            && self.config.ignore_unprotected_alerts()
+        {
+            self.push_buffer(record.into_buffer());
+            return Ok(None);
+        }
+
         match record.record().content_type {
             ContentType::Handshake if self.release_app_data && self.is_client && epoch >= 3 => {
                 let count = record.handshakes().len();

@@ -100,6 +100,7 @@ pub struct Config {
     max_queue_tx: usize,
     require_client_certificate: bool,
     use_server_cookie: bool,
+    ignore_unprotected_alerts: bool,
     flight_start_rto: Duration,
     flight_retries: usize,
     handshake_timeout: Duration,
@@ -124,6 +125,7 @@ impl Config {
             max_queue_tx: 10,
             require_client_certificate: true,
             use_server_cookie: true,
+            ignore_unprotected_alerts: false,
             flight_start_rto: Duration::from_secs(1),
             flight_retries: 4,
             handshake_timeout: Duration::from_secs(40),
@@ -191,6 +193,14 @@ impl Config {
     #[inline(always)]
     pub fn use_server_cookie(&self) -> bool {
         self.use_server_cookie
+    }
+
+    /// Whether the handshake goes on after an alert that is not protected.
+    ///
+    /// See [`ConfigBuilder::ignore_unprotected_alerts`].
+    #[inline(always)]
+    pub fn ignore_unprotected_alerts(&self) -> bool {
+        self.ignore_unprotected_alerts
     }
 
     /// Time of first retry.
@@ -399,6 +409,7 @@ pub struct ConfigBuilder {
     max_queue_tx: usize,
     require_client_certificate: bool,
     use_server_cookie: bool,
+    ignore_unprotected_alerts: bool,
     flight_start_rto: Duration,
     flight_retries: usize,
     handshake_timeout: Duration,
@@ -498,6 +509,30 @@ impl ConfigBuilder {
     /// can still send a HelloRetryRequest to request a different key share.
     pub fn use_server_cookie(mut self, use_cookie: bool) -> Self {
         self.use_server_cookie = use_cookie;
+        self
+    }
+
+    /// Set whether the handshake goes on after an alert that is not protected.
+    ///
+    /// Until there are keys no alert is protected, so anyone who can send from
+    /// the address of the peer can forge one. When false (the default), a fatal
+    /// one ends the handshake. DTLS 1.3 ignores the level: there any ends it but
+    /// user_canceled, and close_notify, after which later records are dropped.
+    ///
+    /// When true, such an alert ends nothing and changes nothing.
+    /// [`Dtls::poll_alert`](crate::Dtls::poll_alert) still gives it, so the
+    /// application can end the handshake itself, by dropping the endpoint. If it
+    /// does not, a peer that did refuse is only noticed at the
+    /// [`handshake_timeout`](Self::handshake_timeout).
+    ///
+    /// Once there are keys, an alert that is not protected never ends anything,
+    /// whatever this is.
+    ///
+    /// It does not hold for a client of [`Dtls::new_auto`](crate::Dtls::new_auto)
+    /// until it knows the version: before that an alert is an error, like all else
+    /// that does not tell the version.
+    pub fn ignore_unprotected_alerts(mut self, ignore: bool) -> Self {
+        self.ignore_unprotected_alerts = ignore;
         self
     }
 
@@ -875,6 +910,7 @@ impl ConfigBuilder {
             max_queue_tx: self.max_queue_tx,
             require_client_certificate: self.require_client_certificate,
             use_server_cookie: self.use_server_cookie,
+            ignore_unprotected_alerts: self.ignore_unprotected_alerts,
             flight_start_rto: self.flight_start_rto,
             flight_retries: self.flight_retries,
             handshake_timeout: self.handshake_timeout,
@@ -928,6 +964,7 @@ impl fmt::Debug for Config {
                 &self.require_client_certificate,
             )
             .field("use_server_cookie", &self.use_server_cookie)
+            .field("ignore_unprotected_alerts", &self.ignore_unprotected_alerts)
             .field("flight_start_rto", &self.flight_start_rto)
             .field("flight_retries", &self.flight_retries)
             .field("handshake_timeout", &self.handshake_timeout)
@@ -956,6 +993,7 @@ impl fmt::Debug for ConfigBuilder {
                 &self.require_client_certificate,
             )
             .field("use_server_cookie", &self.use_server_cookie)
+            .field("ignore_unprotected_alerts", &self.ignore_unprotected_alerts)
             .field("flight_start_rto", &self.flight_start_rto)
             .field("flight_retries", &self.flight_retries)
             .field("handshake_timeout", &self.handshake_timeout)
