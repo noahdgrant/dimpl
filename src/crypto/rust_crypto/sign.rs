@@ -261,19 +261,30 @@ impl SignatureVerifier for RustCryptoSignatureVerifier {
             .map_err(|_| CryptoError::InvalidSubjectPublicKey)?;
         verify_with_key(&spki, data, signature, hash_alg, sig_alg)
     }
+
+    fn check_public_key(&self, public_key: &[u8]) -> Result<(), CryptoError> {
+        let spki = SubjectPublicKeyInfoOwned::from_der(public_key)
+            .map_err(|_| CryptoError::InvalidSubjectPublicKey)?;
+        read_key(&spki).map(drop)
+    }
 }
 
-fn verify_with_key(
-    spki: &SubjectPublicKeyInfoOwned,
-    data: &[u8],
-    signature: &[u8],
-    hash_alg: HashAlgorithm,
-    sig_alg: SignatureAlgorithm,
-) -> Result<(), CryptoError> {
-    if sig_alg != SignatureAlgorithm::ECDSA {
-        return Err(CryptoError::UnsupportedSignatureAlgorithm(sig_alg));
-    }
+/// A public key that signatures can be verified with.
+enum PublicKey {
+    P256(VerifyingKey<NistP256>),
+    P384(VerifyingKey<NistP384>),
+}
 
+impl PublicKey {
+    fn group(&self) -> NamedGroup {
+        match self {
+            PublicKey::P256(_) => NamedGroup::Secp256r1,
+            PublicKey::P384(_) => NamedGroup::Secp384r1,
+        }
+    }
+}
+
+fn read_key(spki: &SubjectPublicKeyInfoOwned) -> Result<PublicKey, CryptoError> {
     const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 
     if spki.algorithm.oid != OID_EC_PUBLIC_KEY {
@@ -293,12 +304,30 @@ fn verify_with_key(
         .decode_as()
         .map_err(|_| CryptoError::InvalidEcCurveParameter)?;
 
-    let group = match curve_oid {
-        OID_P256 => NamedGroup::Secp256r1,
-        OID_P384 => NamedGroup::Secp384r1,
-        _ => return Err(CryptoError::UnsupportedEcCurve),
-    };
+    match curve_oid {
+        OID_P256 => VerifyingKey::from_sec1_bytes(pubkey_bytes)
+            .map(PublicKey::P256)
+            .map_err(|_| CryptoError::InvalidPublicKey(NamedGroup::Secp256r1)),
+        OID_P384 => VerifyingKey::from_sec1_bytes(pubkey_bytes)
+            .map(PublicKey::P384)
+            .map_err(|_| CryptoError::InvalidPublicKey(NamedGroup::Secp384r1)),
+        _ => Err(CryptoError::UnsupportedEcCurve),
+    }
+}
 
+fn verify_with_key(
+    spki: &SubjectPublicKeyInfoOwned,
+    data: &[u8],
+    signature: &[u8],
+    hash_alg: HashAlgorithm,
+    sig_alg: SignatureAlgorithm,
+) -> Result<(), CryptoError> {
+    if sig_alg != SignatureAlgorithm::ECDSA {
+        return Err(CryptoError::UnsupportedSignatureAlgorithm(sig_alg));
+    }
+
+    let key = read_key(spki)?;
+    let group = key.group();
     check_verify_scheme(sig_alg, hash_alg, group)?;
 
     use ecdsa::signature::hazmat::PrehashVerifier;
@@ -312,36 +341,23 @@ fn verify_with_key(
         _ => unreachable!(),
     };
 
-    match group {
-        NamedGroup::Secp256r1 => {
-            let verifying_key = VerifyingKey::<NistP256>::from_sec1_bytes(pubkey_bytes)
-                .map_err(|_| CryptoError::InvalidPublicKey(NamedGroup::Secp256r1))?;
+    let verified = match key {
+        PublicKey::P256(key) => {
             let sig = Signature::<NistP256>::from_der(signature)
                 .map_err(|_| CryptoError::InvalidSignatureFormat)?;
-            verifying_key.verify_prehash(&hash, &sig).map_err(|_| {
-                CryptoError::SignatureVerificationFailed {
-                    signature: sig_alg,
-                    hash: hash_alg,
-                    group,
-                }
-            })
+            key.verify_prehash(&hash, &sig)
         }
-        NamedGroup::Secp384r1 => {
-            let verifying_key = VerifyingKey::<NistP384>::from_sec1_bytes(pubkey_bytes)
-                .map_err(|_| CryptoError::InvalidPublicKey(NamedGroup::Secp384r1))?;
+        PublicKey::P384(key) => {
             let sig = Signature::<NistP384>::from_der(signature)
                 .map_err(|_| CryptoError::InvalidSignatureFormat)?;
-            verifying_key.verify_prehash(&hash, &sig).map_err(|_| {
-                CryptoError::SignatureVerificationFailed {
-                    signature: sig_alg,
-                    hash: hash_alg,
-                    group,
-                }
-            })
+            key.verify_prehash(&hash, &sig)
         }
-        // unreachable: OID match above only produces Secp256r1/Secp384r1
-        _ => unreachable!(),
-    }
+    };
+    verified.map_err(|_| CryptoError::SignatureVerificationFailed {
+        signature: sig_alg,
+        hash: hash_alg,
+        group,
+    })
 }
 
 /// Static instance of the key provider.
@@ -354,6 +370,45 @@ pub(super) static SIGNATURE_VERIFIER: RustCryptoSignatureVerifier = RustCryptoSi
 mod tests {
     use super::*;
     use crate::certificate::generate_self_signed_certificate;
+
+    #[test]
+    fn a_public_key_is_read_without_a_signature() {
+        for scheme in [
+            SignatureScheme::ECDSA_SECP256R1_SHA256,
+            SignatureScheme::ECDSA_SECP384R1_SHA384,
+        ] {
+            let generated = KEY_PROVIDER.generate_signing_key(scheme).expect("generate");
+            let key = KEY_PROVIDER
+                .load_private_key(&generated.private_key)
+                .expect("load private key");
+            let public_key = key.public_key().expect("public key");
+            let check = |der: &[u8]| SIGNATURE_VERIFIER.check_public_key(der);
+            assert_eq!(check(&public_key), Ok(()));
+
+            let malformed = Err(CryptoError::InvalidSubjectPublicKey);
+            assert_eq!(check(&[&public_key[..], &[0]].concat()), malformed);
+            for length in 0..public_key.len() {
+                assert_eq!(check(&public_key[..length]), malformed);
+            }
+            // The last byte is of the point, which is then not on the curve.
+            let mut elsewhere = public_key.clone();
+            *elsewhere.last_mut().unwrap() ^= 1;
+            assert_eq!(
+                check(&elsewhere),
+                Err(CryptoError::InvalidPublicKey(key_group(scheme)))
+            );
+        }
+        let cert = generate_self_signed_certificate().expect("generate cert");
+        let result = SIGNATURE_VERIFIER.check_public_key(&cert.certificate);
+        assert_eq!(result, Err(CryptoError::InvalidSubjectPublicKey));
+    }
+
+    fn key_group(scheme: SignatureScheme) -> NamedGroup {
+        match scheme {
+            SignatureScheme::ECDSA_SECP256R1_SHA256 => NamedGroup::Secp256r1,
+            _ => NamedGroup::Secp384r1,
+        }
+    }
 
     #[test]
     fn invalid_signature_returns_structured_verification_error() {

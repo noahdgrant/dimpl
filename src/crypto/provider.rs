@@ -362,6 +362,16 @@ pub trait SignatureVerifier: CryptoSafe {
     ) -> Result<(), CryptoError> {
         Err(CryptoError::UnsupportedPublicKeyAlgorithm)
     }
+
+    /// Read a raw public key (RFC 7250), a DER-encoded SubjectPublicKeyInfo, and say what is wrong
+    /// with it if this cannot verify signatures with it.
+    ///
+    /// So an application can refuse a key when it is configured, and not only in a handshake.
+    ///
+    /// The default refuses all, for backends that only support certificates.
+    fn check_public_key(&self, _public_key: &[u8]) -> Result<(), CryptoError> {
+        Err(CryptoError::UnsupportedPublicKeyAlgorithm)
+    }
 }
 
 /// Allow-list of supported (signature, hash, curve) combinations for
