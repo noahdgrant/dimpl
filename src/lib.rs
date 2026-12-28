@@ -1179,6 +1179,10 @@ pub enum Output<'a> {
     ///
     /// This is always the last variant returned by a poll cycle.
     /// Internal state is only consistent after reaching `Timeout`.
+    ///
+    /// With DTLS 1.2 it is later than the time that [`Dtls::handle_timeout`] was last given, so
+    /// there is no need to wait longer than this says. Only a client that was not given any yet
+    /// says the time it was made at, as it is to start.
     Timeout(Instant),
     /// The handshake completed and the connection is established.
     Connected,

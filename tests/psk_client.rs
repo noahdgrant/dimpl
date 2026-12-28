@@ -341,6 +341,7 @@ fn connects_over_bad_network(config: fn() -> ConfigBuilder, seed: u64) {
         server.handle_timeout(now).expect("server in time");
         client_out.drain_client(&mut client);
         server_out.drain_server(&mut server);
+        assert!(client_out.timeout > Some(now) && server_out.timeout > Some(now));
         // DTLS does not send application data again, so the test does.
         let send_message = now >= next_message;
         if send_message {
@@ -365,7 +366,7 @@ fn connects_over_bad_network(config: fn() -> ConfigBuilder, seed: u64) {
         }
 
         let deadline = client_out.timeout.min(server_out.timeout).expect("polled");
-        let deadline = deadline.clamp(now, now + Duration::from_millis(500));
+        let deadline = deadline.min(now + Duration::from_millis(500));
         match network.receive(deadline) {
             Some(datagram) => {
                 now = now.max(datagram.at);
@@ -382,8 +383,12 @@ fn connects_over_bad_network(config: fn() -> ConfigBuilder, seed: u64) {
                         .handle_packet(&datagram.data)
                         .expect("client takes it");
                 }
+                client_out.drain_client(&mut client);
+                server_out.drain_server(&mut server);
+                assert!(client_out.timeout > Some(now) && server_out.timeout > Some(now));
             }
-            None => now = deadline.max(now + Duration::from_millis(1)),
+            // Waiting for no longer than they say always gets on.
+            None => now = deadline,
         }
     }
     panic!("no data both ways with seed {seed}: {client:?}, {server:?}");
