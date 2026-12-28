@@ -23,7 +23,13 @@ impl PskClient {
     /// Create a new client that draws nothing from the provider's
     /// [`secure_random`](crate::crypto::CryptoProvider::secure_random), which has to be a `static`.
     ///
-    /// All its random values come from a generator with this seed, its part of a key exchange too.
+    /// All its random values come from a generator with this seed. That goes for its part of a key
+    /// exchange too if the provider's groups have
+    /// [`start_exchange_with_rng`](crate::crypto::SupportedKxGroup::start_exchange_with_rng), as those
+    /// of RustCrypto do. With aws-lc-rs the keys of an exchange, as with
+    /// `ECDHE_PSK_CHACHA20_POLY1305_SHA256`, always come from the generator of aws-lc-rs itself,
+    /// and not from the seed.
+    ///
     /// The seed has to be from a cryptographically secure source, be new for each client, and
     /// stay secret. [`ConfigBuilder::dangerously_set_rng_seed`](crate::ConfigBuilder::dangerously_set_rng_seed)
     /// has no effect on it. Otherwise it is as [`new`](Self::new).

@@ -11,8 +11,8 @@
   * New `Dtls::peer_name`: `PeerVerifier` can give the name of a peer with its yes (breaking)
   * New `SignatureVerifier::check_public_key` reads a raw public key without a signature. It has no default, so
     that no provider refuses every key without a word (breaking)
-  * New `PskClient::with_random_seed`: a session with a random source of its own, with RustCrypto for its key exchange too.
-    `SupportedKxGroup::start_exchange_with_rng` takes a `FillRandom` for that (breaking)
+  * New `PskClient::with_random_seed`: a session with a random source of its own. With RustCrypto that is
+    also for its key exchange. `SupportedKxGroup::start_exchange_with_rng` takes a `FillRandom` for that (breaking)
   * New `ConfigBuilder::ignore_unprotected_alerts`: the handshake goes on after an alert that anyone can forge,
     which `poll_alert` still gives, so that the application decides
   * DTLS 1.2: an unprotected alert behind protected records no longer has the whole datagram dropped
