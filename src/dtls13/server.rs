@@ -617,10 +617,14 @@ impl State {
         } else {
             let kx_buf = server.engine.pop_buffer();
             let key_exchange = kx_group
-                .start_exchange_with_rng(
-                    kx_buf,
-                    server.engine.config().crypto_provider().secure_random,
-                )
+                .start_exchange_with_rng(kx_buf, &mut |bytes| {
+                    server
+                        .engine
+                        .config()
+                        .crypto_provider()
+                        .secure_random
+                        .fill(bytes)
+                })
                 .map_err(Error::CryptoError)?;
 
             // Store server's public key in extension_data

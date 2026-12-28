@@ -5,7 +5,7 @@ use p256::{PublicKey as P256PublicKey, ecdh::EphemeralSecret, elliptic_curve::Ge
 use p384::{PublicKey as P384PublicKey, ecdh::EphemeralSecret as P384EphemeralSecret};
 use rand::{TryCryptoRng, TryRng};
 
-use super::super::{ActiveKeyExchange, SecureRandom, SupportedKxGroup};
+use super::super::{ActiveKeyExchange, FillRandom, SecureRandom, SupportedKxGroup};
 use super::random::SECURE_RANDOM;
 use super::x25519_mlkem768::X25519MlKem768;
 use crate::buffer::Buf;
@@ -50,12 +50,12 @@ impl core::fmt::Debug for EcdhKeyExchange {
 }
 
 impl EcdhKeyExchange {
-    fn new(group: NamedGroup, mut buf: Buf, rng: &dyn SecureRandom) -> Result<Self, CryptoError> {
+    fn new(group: NamedGroup, mut buf: Buf, rng: &mut FillRandom<'_>) -> Result<Self, CryptoError> {
         let mut rng = Rng(rng);
         match group {
             NamedGroup::X25519 => {
                 let mut bytes = [0u8; 32];
-                rng.0.fill(&mut bytes)?;
+                (rng.0)(&mut bytes)?;
                 let secret = x25519_dalek::StaticSecret::from(bytes);
                 zeroize_bytes(&mut bytes);
                 let public_key_obj = x25519_dalek::PublicKey::from(&secret);
@@ -158,13 +158,13 @@ impl SupportedKxGroup for X25519Kx {
     }
 
     fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-        self.start_exchange_with_rng(buf, &SECURE_RANDOM)
+        self.start_exchange_with_rng(buf, &mut |bytes| SECURE_RANDOM.fill(bytes))
     }
 
     fn start_exchange_with_rng(
         &self,
         buf: Buf,
-        rng: &dyn SecureRandom,
+        rng: &mut FillRandom<'_>,
     ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange::new(
             NamedGroup::X25519,
@@ -184,13 +184,13 @@ impl SupportedKxGroup for P256 {
     }
 
     fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-        self.start_exchange_with_rng(buf, &SECURE_RANDOM)
+        self.start_exchange_with_rng(buf, &mut |bytes| SECURE_RANDOM.fill(bytes))
     }
 
     fn start_exchange_with_rng(
         &self,
         buf: Buf,
-        rng: &dyn SecureRandom,
+        rng: &mut FillRandom<'_>,
     ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange::new(
             NamedGroup::Secp256r1,
@@ -210,13 +210,13 @@ impl SupportedKxGroup for P384 {
     }
 
     fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-        self.start_exchange_with_rng(buf, &SECURE_RANDOM)
+        self.start_exchange_with_rng(buf, &mut |bytes| SECURE_RANDOM.fill(bytes))
     }
 
     fn start_exchange_with_rng(
         &self,
         buf: Buf,
-        rng: &dyn SecureRandom,
+        rng: &mut FillRandom<'_>,
     ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange::new(
             NamedGroup::Secp384r1,
@@ -226,10 +226,10 @@ impl SupportedKxGroup for P384 {
     }
 }
 
-/// A [`SecureRandom`] as the `rand_core` RNG the RustCrypto key types take.
-struct Rng<'a>(&'a dyn SecureRandom);
+/// A [`FillRandom`] as the `rand_core` RNG the RustCrypto key types take.
+struct Rng<'a>(&'a mut FillRandom<'a>);
 
-/// The [`SecureRandom`] failed (its error is a [`CryptoError`], which isn't a
+/// The [`FillRandom`] failed (its error is a [`CryptoError`], which isn't a
 /// `core::error::Error`, as `rand_core` wants).
 #[derive(Debug)]
 struct RngFailed;
@@ -264,11 +264,11 @@ impl TryRng for Rng<'_> {
     }
 
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), RngFailed> {
-        self.0.fill(dst).map_err(|_| RngFailed)
+        (self.0)(dst).map_err(|_| RngFailed)
     }
 }
 
-// The provider's `SecureRandom` is, by its contract, cryptographically secure.
+// A `FillRandom` is, by its contract, cryptographically secure.
 impl TryCryptoRng for Rng<'_> {}
 
 /// Overwrite key bytes that have been copied into a secret (best effort:
@@ -325,7 +325,7 @@ mod tests {
             let start = |seed| {
                 let rng = Counting(core::sync::atomic::AtomicU8::new(seed));
                 group
-                    .start_exchange_with_rng(Buf::new(), &rng)
+                    .start_exchange_with_rng(Buf::new(), &mut |bytes| rng.fill(bytes))
                     .expect("start key exchange")
                     .pub_key()
                     .to_vec()
@@ -340,7 +340,9 @@ mod tests {
     fn failing_rng_fails_the_key_exchange() {
         for group in ALL_KX_GROUPS {
             assert_eq!(
-                group.start_exchange_with_rng(Buf::new(), &Failing).err(),
+                group
+                    .start_exchange_with_rng(Buf::new(), &mut |bytes| Failing.fill(bytes))
+                    .err(),
                 Some(CryptoError::OperationFailed(CryptoOperation::FillRandom)),
                 "{:?}",
                 group.name()

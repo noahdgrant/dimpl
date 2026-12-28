@@ -38,7 +38,9 @@ use crate::dtls12::message::{DigitallySigned, SelectedTypes};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
 use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
 use crate::timer::HandshakeTimers;
-use crate::{Arc, Config, DtlsCertificate, Error, InternalError, KeyingMaterial, Output};
+use crate::{
+    Arc, Config, DtlsCertificate, Error, InternalError, KeyingMaterial, Output, SeededRng,
+};
 
 /// DTLS client
 pub struct Client {
@@ -115,6 +117,13 @@ impl Client {
     /// Create a new PSK-only DTLS client (no certificate).
     pub fn new_psk(config: Arc<Config>, now: Instant) -> Client {
         let engine = Engine::new(config, AuthMode::Psk);
+        Self::new_with_engine(engine, now)
+    }
+
+    /// The same with a random source of its own, which nobody can guess.
+    pub fn new_psk_with_seed(config: Arc<Config>, seed: [u8; 32], now: Instant) -> Client {
+        let rng = SeededRng::with_secret_seed(seed, config.crypto_provider().secure_random);
+        let engine = Engine::with_rng(config, AuthMode::Psk, rng);
         Self::new_with_engine(engine, now)
     }
 
@@ -845,10 +854,16 @@ impl State {
         // We already have the curve and public key extracted
         let kx_buf = Buf::new();
         let shared_secret = Buf::new();
-        client
-            .engine
-            .crypto_context_mut()
-            .process_ecdh_params(named_group, public_key_vec, kx_buf, shared_secret)
+        let engine = &mut client.engine;
+        engine
+            .crypto_context
+            .process_ecdh_params(
+                named_group,
+                public_key_vec,
+                kx_buf,
+                shared_secret,
+                &mut engine.rng,
+            )
             .map_err(Error::CryptoError)?;
 
         Ok(Self::AwaitCertificateRequest)
@@ -953,10 +968,16 @@ impl State {
         let public_key = &client.defragment_buffer[public_key_range];
         let kx_buf = Buf::new();
         let shared_secret = Buf::new();
-        client
-            .engine
-            .crypto_context_mut()
-            .process_ecdh_params(named_group, public_key, kx_buf, shared_secret)
+        let engine = &mut client.engine;
+        engine
+            .crypto_context
+            .process_ecdh_params(
+                named_group,
+                public_key,
+                kx_buf,
+                shared_secret,
+                &mut engine.rng,
+            )
             .map_err(Error::CryptoError)?;
 
         // PSK has no CertificateRequest

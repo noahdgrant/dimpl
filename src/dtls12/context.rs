@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 
 use crate::CryptoError;
+use crate::SeededRng;
 use crate::buffer::{Buf, TmpBuf, ToBuf};
 use crate::credentials::CertificateType;
 use crate::crypto;
@@ -212,6 +213,7 @@ impl CryptoContext {
         &mut self,
         named_group: NamedGroup,
         kx_buf: Buf,
+        rng: &mut SeededRng,
     ) -> Result<&[u8], CryptoError> {
         // Find the matching key exchange group from the provider
         let kx_group = self
@@ -221,7 +223,7 @@ impl CryptoContext {
             .ok_or(CryptoError::UnsupportedEcdheNamedGroup(named_group))?;
 
         self.key_exchange =
-            Some(kx_group.start_exchange_with_rng(kx_buf, self.provider().secure_random)?);
+            Some(kx_group.start_exchange_with_rng(kx_buf, &mut |bytes| rng.fill_secret(bytes))?);
         self.maybe_init_key_exchange()
     }
 
@@ -232,6 +234,7 @@ impl CryptoContext {
         server_public: &[u8],
         kx_buf: Buf,
         shared_secret: Buf,
+        rng: &mut SeededRng,
     ) -> Result<(), CryptoError> {
         // Find the matching key exchange group from the provider
         let kx_group = self
@@ -242,7 +245,7 @@ impl CryptoContext {
 
         // Create a new ECDH key exchange
         self.key_exchange =
-            Some(kx_group.start_exchange_with_rng(kx_buf, self.provider().secure_random)?);
+            Some(kx_group.start_exchange_with_rng(kx_buf, &mut |bytes| rng.fill_secret(bytes))?);
 
         // Generate our keypair
         let _our_public = self.maybe_init_key_exchange()?;

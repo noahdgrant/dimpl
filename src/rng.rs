@@ -5,13 +5,17 @@
 //! threshold jitter) comes from the configured crypto provider's
 //! [`SecureRandom`], the same source the provider uses for its own keys.
 //!
+//! A session can have a secret seed of its own instead, for a device whose
+//! source cannot be a `static`. Then all of them come from a generator with
+//! that seed, and its key exchange too.
+//!
 //! When a seed is provided via [`Config::rng_seed`], those values come from a
 //! deterministic generator instead. This is useful for testing and debugging.
 
 use core::fmt;
 
 use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::{Rng, RngExt, SeedableRng};
 
 use crate::CryptoError;
 use crate::crypto::SecureRandom;
@@ -24,6 +28,8 @@ use self::tests::Unused;
 pub struct SeededRng {
     source: &'static dyn SecureRandom,
     seeded: Option<StdRng>,
+    /// Whether nobody can guess what `seeded` gives.
+    is_secret: bool,
 }
 
 impl SeededRng {
@@ -33,7 +39,33 @@ impl SeededRng {
     /// `source` is not used.
     pub fn new(seed: Option<u64>, source: &'static dyn SecureRandom) -> Self {
         let seeded = seed.map(StdRng::seed_from_u64);
-        Self { source, seeded }
+        Self {
+            source,
+            seeded,
+            is_secret: false,
+        }
+    }
+
+    /// Create a random source of one session, which draws nothing from `source`.
+    ///
+    /// The generator is ChaCha12, so it is as good as the seed.
+    pub fn with_secret_seed(seed: [u8; 32], source: &'static dyn SecureRandom) -> Self {
+        Self {
+            source,
+            seeded: Some(StdRng::from_seed(seed)),
+            is_secret: true,
+        }
+    }
+
+    /// Random bytes for a private key: never from a seed that is for tests.
+    pub fn fill_secret(&mut self, bytes: &mut [u8]) -> Result<(), CryptoError> {
+        match &mut self.seeded {
+            Some(rng) if self.is_secret => {
+                rng.fill_bytes(bytes);
+                Ok(())
+            }
+            _ => self.source.fill(bytes),
+        }
     }
 
     /// `N` random bytes. A failure of the provider's source is returned.
@@ -178,6 +210,29 @@ mod tests {
             "Same seed should produce same values"
         );
         assert_eq!(rng1.jitter_u64(), rng2.jitter_u64());
+    }
+
+    #[test]
+    fn a_secret_seed_is_all_that_a_session_draws_from() {
+        let draw = |seed| {
+            let mut rng = SeededRng::with_secret_seed(seed, &Unused);
+            let mut key = [0; 32];
+            rng.fill_secret(&mut key).unwrap();
+            (key, rng.random::<32>().unwrap(), rng.jitter_u64())
+        };
+        let (key, random, _) = draw([1; 32]);
+        assert_ne!(key, random);
+        assert_eq!(draw([1; 32]), draw([1; 32]));
+        assert_ne!(draw([1; 32]), draw([2; 32]));
+    }
+
+    #[test]
+    fn a_seed_for_tests_makes_no_keys() {
+        static SOURCE: Counting = Counting(AtomicUsize::new(0));
+        let mut rng = SeededRng::new(Some(1), &SOURCE);
+        let mut key = [0; 32];
+        rng.fill_secret(&mut key).unwrap();
+        assert_eq!(key, [0xA5; 32]);
     }
 
     #[test]

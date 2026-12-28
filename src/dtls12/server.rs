@@ -789,8 +789,8 @@ impl State {
                 PskParams::serialize_from_bytes(&hint, body);
                 let kx_buf = Buf::new();
                 let pubkey = engine
-                    .crypto_context_mut()
-                    .init_ecdh_server(named_group, kx_buf)
+                    .crypto_context
+                    .init_ecdh_server(named_group, kx_buf, &mut engine.rng)
                     .map_err(Error::CryptoError)?;
                 body.push(CurveType::NamedCurve.as_u8());
                 body.extend_from_slice(&named_group.as_u16().to_be_bytes());
@@ -1479,8 +1479,8 @@ fn handshake_create_server_key_exchange(
             let (curve_type, named_group) = (CurveType::NamedCurve, named_group);
             let kx_buf = Buf::new();
             let pubkey = engine
-                .crypto_context_mut()
-                .init_ecdh_server(named_group, kx_buf)
+                .crypto_context
+                .init_ecdh_server(named_group, kx_buf, &mut engine.rng)
                 .map_err(Error::CryptoError)?;
 
             trace!(

@@ -15,7 +15,7 @@ use zeroize::Zeroize;
 use super::random::SECURE_RANDOM;
 use crate::CryptoError;
 use crate::buffer::Buf;
-use crate::crypto::{ActiveKeyExchange, SecureRandom, SupportedKxGroup};
+use crate::crypto::{ActiveKeyExchange, FillRandom, SecureRandom, SupportedKxGroup};
 use crate::types::NamedGroup;
 
 const ENCAPSULATION_KEY_LEN: usize = 1184;
@@ -40,20 +40,20 @@ impl SupportedKxGroup for X25519MlKem768 {
     }
 
     fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
-        self.start_exchange_with_rng(buf, &SECURE_RANDOM)
+        self.start_exchange_with_rng(buf, &mut |bytes| SECURE_RANDOM.fill(bytes))
     }
 
     fn start_exchange_with_rng(
         &self,
         mut buf: Buf,
-        rng: &dyn SecureRandom,
+        rng: &mut FillRandom<'_>,
     ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         let mut seed = [0u8; 64];
-        rng.fill(&mut seed)?;
+        rng(&mut seed)?;
         let decapsulation_key = DecapsulationKey768::from_seed(seed.into());
         seed.zeroize();
         let mut bytes = [0u8; X25519_LEN];
-        rng.fill(&mut bytes)?;
+        rng(&mut bytes)?;
         let secret = StaticSecret::from(bytes);
         bytes.zeroize();
         let public_key = PublicKey::from(&secret);

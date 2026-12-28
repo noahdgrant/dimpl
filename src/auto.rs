@@ -113,7 +113,7 @@ impl HybridClientHello {
             ))?;
         let kx_buf = Buf::new();
         let key_exchange = group
-            .start_exchange_with_rng(kx_buf, config.crypto_provider().secure_random)
+            .start_exchange_with_rng(kx_buf, &mut |bytes| rng.fill_secret(bytes))
             .map_err(Error::CryptoError)?;
 
         // cipher_suites: 1.3 suites first, then non-PSK DTLS 1.2 suites, none with CBC.

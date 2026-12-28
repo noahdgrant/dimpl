@@ -20,6 +20,20 @@ pub struct PskClient {
 }
 
 impl PskClient {
+    /// Create a new client that draws nothing from the provider's
+    /// [`secure_random`](crate::crypto::CryptoProvider::secure_random), which has to be a `static`.
+    ///
+    /// All its random values come from a generator with this seed, its part of a key exchange too.
+    /// The seed has to be from a cryptographically secure source, be new for each client, and
+    /// stay secret. [`ConfigBuilder::dangerously_set_rng_seed`](crate::ConfigBuilder::dangerously_set_rng_seed)
+    /// has no effect on it. Otherwise it is as [`new`](Self::new).
+    pub fn with_random_seed(config: Arc<Config>, seed: [u8; 32], now: impl Into<Instant>) -> Self {
+        Self::check(&config);
+        PskClient {
+            client: Client::new_psk_with_seed(config, seed, now.into()),
+        }
+    }
+
     /// Create a new client. The handshake starts with the first
     /// [`handle_timeout`](Self::handle_timeout).
     ///
@@ -27,14 +41,18 @@ impl PskClient {
     /// [`ConfigBuilder::with_psk_client`](crate::ConfigBuilder::with_psk_client)
     /// sets.
     pub fn new(config: Arc<Config>, now: impl Into<Instant>) -> Self {
-        assert!(
-            config.psk_identity().is_some(),
-            "PskClient::new requires a PSK client configuration; \
-             set one via ConfigBuilder::with_psk_client"
-        );
+        Self::check(&config);
         PskClient {
             client: Client::new_psk(config, now.into()),
         }
+    }
+
+    fn check(config: &Config) {
+        assert!(
+            config.psk_identity().is_some(),
+            "PskClient requires a PSK client configuration; \
+             set one via ConfigBuilder::with_psk_client"
+        );
     }
 
     /// Process an incoming DTLS datagram.

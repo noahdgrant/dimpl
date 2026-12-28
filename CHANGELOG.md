@@ -10,6 +10,8 @@
   * New `Dtls::peer_psk_identity`: the identity of the pre-shared key that a client has proved to have
   * New `Dtls::peer_name`: `PeerVerifier` can give the name of a peer with its yes (breaking)
   * New `SignatureVerifier::check_public_key` reads a raw public key without a signature
+  * New `PskClient::with_random_seed`: a session with a random source of its own, for its key exchange too.
+    `SupportedKxGroup::start_exchange_with_rng` takes a `FillRandom` for that (breaking)
   * New `ConfigBuilder::ignore_unprotected_alerts`: the handshake goes on after an alert that anyone can forge,
     which `poll_alert` still gives, so that the application decides
   * DTLS 1.2: an unprotected alert behind protected records no longer has the whole datagram dropped

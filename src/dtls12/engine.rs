@@ -161,8 +161,12 @@ enum PollOutput<'a> {
 
 impl Engine {
     pub fn new(config: Arc<Config>, auth: AuthMode) -> Self {
-        let mut rng = SeededRng::new(config.rng_seed(), config.crypto_provider().secure_random);
+        let rng = SeededRng::new(config.rng_seed(), config.crypto_provider().secure_random);
+        Self::with_rng(config, auth, rng)
+    }
 
+    /// With a random source that is not that of the configuration.
+    pub fn with_rng(config: Arc<Config>, auth: AuthMode, mut rng: SeededRng) -> Self {
         let timers = HandshakeTimers::new(&config, &mut rng);
 
         let crypto_context = CryptoContext::new(auth, Arc::clone(&config));

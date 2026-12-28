@@ -320,8 +320,9 @@ pub trait SupportedKxGroup: CryptoSafe {
 
     /// Start a new key exchange, drawing the ephemeral keypair's randomness
     /// from `rng`. dimpl passes the provider's
-    /// [`secure_random`](CryptoProvider::secure_random), so a caller that
-    /// supplies its own randomness there gets it in the key exchange too.
+    /// [`secure_random`](CryptoProvider::secure_random), or the session's own
+    /// source if it has one, so a caller that supplies its own randomness gets
+    /// it in the key exchange too.
     ///
     /// The default ignores `rng` and calls
     /// [`start_exchange`](Self::start_exchange), for backends that always use
@@ -329,7 +330,7 @@ pub trait SupportedKxGroup: CryptoSafe {
     fn start_exchange_with_rng(
         &self,
         buf: Buf,
-        rng: &dyn SecureRandom,
+        rng: &mut FillRandom<'_>,
     ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         let _ = rng;
         self.start_exchange(buf)
@@ -500,6 +501,9 @@ impl Drop for GeneratedSigningKey {
         self.private_key.zeroize();
     }
 }
+
+/// Fills a buffer with cryptographically secure random bytes, for one key exchange.
+pub type FillRandom<'a> = dyn FnMut(&mut [u8]) -> Result<(), CryptoError> + 'a;
 
 /// Secure random number generator.
 pub trait SecureRandom: CryptoSafe {

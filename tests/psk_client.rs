@@ -5,8 +5,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::crypto::Dtls12CipherSuite;
-use dimpl::{Config, ConfigBuilder, ConfigError, Dtls, Error, Output};
+use dimpl::crypto::{CryptoProvider, Dtls12CipherSuite, SecureRandom};
+use dimpl::{
+    Config, ConfigBuilder, ConfigError, CryptoError, CryptoOperation, Dtls, Error, Output,
+};
 use dimpl::{PskClient, PskResolver, SecurityError};
 
 const IDENTITY: &[u8] = b"my-device";
@@ -128,6 +130,60 @@ fn connects_exchanges_data_and_closes() {
     assert!(server_out.close_notify);
     let result = client.send_application_data(b"late");
     assert_eq!(result, Err(Error::ConnectionClosed));
+}
+
+/// Fails, as a device has that cannot have its source in a `static`.
+#[derive(Debug)]
+struct NoRandom;
+
+impl SecureRandom for NoRandom {
+    fn fill(&self, _: &mut [u8]) -> Result<(), CryptoError> {
+        Err(CryptoError::OperationFailed(CryptoOperation::FillRandom))
+    }
+}
+
+#[test]
+fn a_client_with_a_seed_draws_nothing_from_the_provider() {
+    let now = Instant::now();
+    let suites = [
+        Dtls12CipherSuite::PSK_AES128_CCM_8,
+        // It has an exchange of keys, which only the provider of RustCrypto lets draw from elsewhere.
+        #[cfg(not(feature = "aws-lc-rs"))]
+        Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256,
+    ];
+    for suite in suites {
+        let config = || Config::builder().dtls12_cipher_suites(&[suite]);
+        let provider = CryptoProvider {
+            secure_random: &NoRandom,
+            ..Config::default().crypto_provider().clone()
+        };
+        let config_of_client = config()
+            .with_crypto_provider(provider)
+            .with_psk_client(IDENTITY.to_vec(), Arc::new(OneKey))
+            .build()
+            .expect("client config");
+        let config_of_client = Arc::new(config_of_client);
+        let mut without_seed = PskClient::new(config_of_client.clone(), now);
+        assert!(without_seed.handle_timeout(now).is_err());
+
+        let hello = |seed| {
+            let mut client = PskClient::with_random_seed(config_of_client.clone(), seed, now);
+            client.handle_timeout(now).expect("start client");
+            let mut out = Observed::default();
+            out.drain_client(&mut client);
+            out.packets.remove(0)
+        };
+        assert_eq!(hello([1; 32]), hello([1; 32]));
+        assert_ne!(hello([1; 32]), hello([2; 32]));
+
+        let mut client = PskClient::with_random_seed(config_of_client.clone(), [3; 32], now);
+        let (_, mut server) = endpoints(config, now);
+        let (mut client_out, mut server_out) = (Observed::default(), Observed::default());
+        client.handle_timeout(now).expect("start client");
+        server.handle_timeout(now).expect("start server");
+        exchange(&mut client, &mut server, &mut client_out, &mut server_out);
+        assert!(client_out.connected && server_out.connected, "{suite:?}");
+    }
 }
 
 #[test]

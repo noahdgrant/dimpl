@@ -465,10 +465,14 @@ impl State {
         } else {
             let kx_buf = client.engine.pop_buffer();
             kx_group
-                .start_exchange_with_rng(
-                    kx_buf,
-                    client.engine.config().crypto_provider().secure_random,
-                )
+                .start_exchange_with_rng(kx_buf, &mut |bytes| {
+                    client
+                        .engine
+                        .config()
+                        .crypto_provider()
+                        .secure_random
+                        .fill(bytes)
+                })
                 .map_err(Error::CryptoError)?
         };
 
