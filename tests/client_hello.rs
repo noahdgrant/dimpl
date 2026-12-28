@@ -10,7 +10,7 @@ use dimpl::{Config, ConfigBuilder, Dtls, Error, HelloVerdict, InvalidStateError}
 use dimpl::{Output, PskResolver, VerifiedClientHello, verify_client_hello};
 
 const ADDRESS: &[u8] = b"192.0.2.1:7";
-const SECRET: &[u8] = &[1; 32];
+const SECRET: [u8; 32] = [1; 32];
 /// Where the version, the random and the session ID of a hello are, behind the headers.
 const VERSION: usize = 13 + 12;
 const RANDOM: usize = VERSION + 2;
@@ -65,7 +65,7 @@ fn drain(endpoint: &mut Dtls) -> (Vec<Vec<u8>>, bool) {
     }
 }
 
-fn verify_with(secrets: &[&[u8]], address: &[u8], datagram: &[u8]) -> HelloVerdict {
+fn verify_with(secrets: &[[u8; 32]], address: &[u8], datagram: &[u8]) -> HelloVerdict {
     // The checks of a provider take their time.
     static CONFIG: LazyLock<Config> = LazyLock::new(Config::default);
     let verdict = verify_client_hello(CONFIG.crypto_provider(), secrets, address, datagram);
@@ -127,6 +127,37 @@ fn with_extension(hello: &[u8], number: u16, data: &[u8]) -> Vec<u8> {
     hello.extend((data.len() as u16).to_be_bytes());
     hello.extend(data);
     grow(&mut hello, 4 + data.len());
+    hello
+}
+
+/// Where the length of the cookie is.
+fn cookie_at(hello: &[u8]) -> usize {
+    SESSION_ID + 1 + usize::from(hello[SESSION_ID])
+}
+
+/// The same hello, which has a cookie, with these cipher suites and compression methods only.
+fn with_offer(hello: &[u8], suites: &[u16], methods: &[u8]) -> Vec<u8> {
+    let at = cookie_at(hello) + 1 + 32;
+    let methods_at = at + 2 + usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
+    let end = methods_at + 1 + usize::from(hello[methods_at]);
+    let mut changed = hello[..at].to_vec();
+    changed.extend((suites.len() as u16 * 2).to_be_bytes());
+    changed.extend(suites.iter().flat_map(|suite| suite.to_be_bytes()));
+    changed.push(methods.len() as u8);
+    changed.extend(methods);
+    changed.extend(&hello[end..]);
+    let fragment = changed.len() as u16 - 13;
+    for (at, length) in [(11, fragment), (15, fragment - 12), (23, fragment - 12)] {
+        changed[at..at + 2].copy_from_slice(&length.to_be_bytes());
+    }
+    changed
+}
+
+/// The same hello, which has a cookie, with the one that it gets.
+fn with_its_cookie(mut hello: Vec<u8>) -> Vec<u8> {
+    let request = cookie_request(verify(&hello));
+    let at = cookie_at(&hello) + 1;
+    hello[at..at + 32].copy_from_slice(&request[28..]);
     hello
 }
 
@@ -208,18 +239,34 @@ fn a_cookie_is_for_the_parameters_of_a_hello() {
     with_session_id[SESSION_ID] = 1;
     with_session_id.insert(COOKIE, 7);
     grow(&mut with_session_id, 1);
-    let suites = COOKIE + 1 + 32 + 2;
-    let other_suite = change(suites + 1, second[suites + 1] ^ 0xff);
     for changed in [
         change(VERSION + 1, 0xfc),
         change(RANDOM, second[RANDOM] ^ 1),
         change(RANDOM + 31, second[RANDOM + 31] ^ 1),
         change(COOKIE + 1, second[COOKIE + 1] ^ 1),
         change(COOKIE + 32, second[COOKIE + 32] ^ 1),
-        other_suite,
-        with_session_id,
+        with_session_id.clone(),
     ] {
         cookie_request(verify(&changed));
+    }
+    let mut with_session_id = with_its_cookie(with_session_id);
+    verified(verify(&with_session_id));
+    with_session_id[SESSION_ID + 1] ^= 1;
+    cookie_request(verify(&with_session_id));
+    // The numbers of cipher suites and compression methods, one of each that we do not have.
+    let (suites, methods) = ([0xc0a8, 0x1301], [0, 1]);
+    let offer = with_its_cookie(with_offer(&second, &suites, &methods));
+    verified(verify(&offer));
+    for (suites, methods) in [
+        (&[0x1301, 0xc0a8][..], &methods[..]),
+        (&[0xc0a8, 0xc0ae], &methods),
+        (&[0xc0a8, 0x1302], &methods),
+        (&[0xc0a8], &methods),
+        (&suites, &[1, 0]),
+        (&suites, &[0, 2]),
+        (&suites, &[0]),
+    ] {
+        cookie_request(verify(&with_offer(&offer, suites, methods)));
     }
     // A client may repeat its hello with other extensions.
     verified(verify(&with_extension(&second, 4321, b"new")));
@@ -228,7 +275,7 @@ fn a_cookie_is_for_the_parameters_of_a_hello() {
 #[test]
 fn a_secret_can_change_while_clients_have_cookies() {
     let (mut client, [first, second]) = hellos(Instant::now());
-    let new: &[u8] = &[2; 32];
+    let new = [2; 32];
     verified(verify_with(&[new, SECRET], ADDRESS, &second));
     // The new cookie is made with the new secret.
     let request = cookie_request(verify_with(&[new], ADDRESS, &second));

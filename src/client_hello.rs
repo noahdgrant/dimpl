@@ -71,9 +71,13 @@ impl VerifiedClientHello {
 /// that it is at its address (RFC 6347, section 4.2.1). No answer is longer than what it answers.
 ///
 /// `address` is the client's, in any form that differs between addresses. A cookie is only good for the
-/// address it was made for. It is also only good with one of the `secrets`. The first makes new cookies.
-/// To change it, put another in front, and leave the last one behind it for a while, for the clients
-/// that have a cookie already.
+/// address it was made for.
+///
+/// It is also only good with one of the `secrets`. Each is 32 bytes of a cryptographically secure random
+/// source: whoever can guess one can make cookies for any address. The first makes new cookies. A cookie
+/// can be used again for as long as its secret is there, so somebody could collect them at many addresses
+/// and use them later (RFC 6347, section 4.2.1). Against that put a new secret in front often, such as
+/// each minute, and leave only the last one behind it, for the clients that have a cookie already.
 ///
 /// Only the first record of the datagram counts, and it has to have all of the ClientHello. A client
 /// whose hello is in fragments gets no answer, as the first ones would have to be kept.
@@ -84,29 +88,35 @@ impl VerifiedClientHello {
 /// use dimpl::crypto::rust_crypto::default_provider;
 /// use dimpl::{HelloVerdict, verify_client_hello};
 ///
-/// let (new, old) = ([1; 32], [2; 32]);
+/// let provider = default_provider();
+/// // Now, and a minute ago.
+/// let mut secrets = [[0; 32]; 2];
+/// for secret in &mut secrets {
+///     provider.secure_random.fill(secret)?;
+/// }
 /// let datagram = b"not DTLS";
-/// match verify_client_hello(&default_provider(), &[&new, &old], b"192.0.2.1:5684", datagram) {
+/// match verify_client_hello(&provider, &secrets, b"192.0.2.1:5684", datagram) {
 ///     HelloVerdict::Ignore => {}
 ///     HelloVerdict::SendCookie(_answer) | HelloVerdict::RefuseVersion(_answer) => { /* send it */ }
 ///     HelloVerdict::Verified(_hello) => { /* Dtls::handle_client_hello of a new server */ }
 /// }
 /// # }
+/// # Ok::<(), dimpl::CryptoError>(())
 /// ```
 pub fn verify_client_hello(
     provider: &CryptoProvider,
-    secrets: &[&[u8]],
+    secrets: &[[u8; 32]],
     address: &[u8],
     datagram: &[u8],
 ) -> HelloVerdict {
-    let Some((record, message_seq, hello)) = parse(datagram) else {
+    let Some((record, message_seq, hello, body)) = parse(datagram) else {
         return HelloVerdict::Ignore;
     };
     if !hello.offers_dtls12() {
         return HelloVerdict::RefuseVersion(refuse_version(&record, &hello));
     }
     let hmac = provider.hmac_provider;
-    let is_good = |secret: &&[u8]| verify_cookie(hmac, secret, address, &hello);
+    let is_good = |secret: &[u8; 32]| verify_cookie(hmac, secret, address, body, &hello.cookie);
     if secrets.iter().any(is_good) {
         // A client that has a cookie has had a HelloVerifyRequest for each message before this one.
         if !(1..=MAX_VERIFY_REQUESTS).contains(&message_seq) {
@@ -124,58 +134,64 @@ pub fn verify_client_hello(
     }
     let cookie = secrets
         .first()
-        .and_then(|secret| compute_cookie(hmac, secret, address, &hello).ok());
+        .and_then(|secret| compute_cookie(hmac, secret, address, body).ok());
     match cookie {
         Some(cookie) => HelloVerdict::SendCookie(request_cookie(&record, message_seq, cookie)),
         None => HelloVerdict::Ignore,
     }
 }
 
-/// The cookie of a ClientHello. It is for the parameters that a client repeats as they were (RFC 6347,
-/// section 4.2.1). The cipher suites that we do not know are left out.
+/// The cookie of the ClientHello with this body. It is for the parameters that a client repeats as they
+/// were (RFC 6347, section 4.2.1), also what we do not know of them.
 pub fn compute_cookie(
     hmac: &dyn HmacProvider,
-    secret: &[u8],
+    secret: &[u8; 32],
     address: &[u8],
-    hello: &ClientHello,
+    body: &[u8],
 ) -> Result<Cookie, Error> {
+    let failed = CryptoError::OperationFailed(CryptoOperation::ComputeCookie);
+    let [before, after] = around_cookie(body).ok_or(failed.clone())?;
     let mut data = Buf::new();
     data.extend_from_slice(&(address.len() as u64).to_be_bytes());
     data.extend_from_slice(address);
-    data.extend_from_slice(&hello.client_version.as_u16().to_be_bytes());
-    hello.random.serialize(&mut data);
-    data.push(hello.session_id.len() as u8);
-    data.extend_from_slice(&hello.session_id);
-    data.push(hello.cipher_suites.len() as u8);
-    for suite in &hello.cipher_suites {
-        data.extend_from_slice(&suite.as_u16().to_be_bytes());
-    }
-    for method in &hello.compression_methods {
-        data.push(method.as_u8());
-    }
+    data.extend_from_slice(before);
+    data.extend_from_slice(after);
     let tag = hmac
         .hmac_sha256(secret, &data)
         .map_err(Error::CryptoError)?;
-    Cookie::try_new(&tag)
-        .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputeCookie).into())
+    Cookie::try_new(&tag).map_err(|_| failed.into())
 }
 
-/// Whether the ClientHello has the cookie that [`compute_cookie`] makes for it.
+/// Whether this is the cookie that [`compute_cookie`] makes for the ClientHello with this body.
 pub fn verify_cookie(
     hmac: &dyn HmacProvider,
-    secret: &[u8],
+    secret: &[u8; 32],
     address: &[u8],
-    hello: &ClientHello,
+    body: &[u8],
+    cookie: &Cookie,
 ) -> bool {
-    compute_cookie(hmac, secret, address, hello).is_ok_and(|expected| {
+    compute_cookie(hmac, secret, address, body).is_ok_and(|expected| {
         // Constant-time, against timing attacks. A cookie of another length is not equal.
-        expected.as_ref().ct_eq(hello.cookie.as_ref()).into()
+        expected.as_ref().ct_eq(cookie.as_ref()).into()
     })
 }
 
-/// The first record of a datagram, with the number of the message in it, if it has all of a ClientHello
-/// and nothing else.
-fn parse(datagram: &[u8]) -> Option<(DTLSRecord, u16, ClientHello)> {
+/// What a ClientHello has before its cookie, which is the version, the random and the session ID, and
+/// behind it up to the extensions, which is the cipher suites and the compression methods. Each has its
+/// length in front.
+fn around_cookie(body: &[u8]) -> Option<[&[u8]; 2]> {
+    const SESSION_ID: usize = 2 + 32;
+    let behind = |at: usize| Some(at + 1 + usize::from(*body.get(at)?));
+    let cookie = behind(SESSION_ID)?;
+    let suites = behind(cookie)?;
+    let length = body.get(suites..)?.first_chunk()?;
+    let methods = suites + 2 + usize::from(u16::from_be_bytes(*length));
+    Some([body.get(..cookie)?, body.get(suites..behind(methods)?)?])
+}
+
+/// The first record of a datagram, with the number of the message in it, and its body, if it has all of a
+/// ClientHello and nothing else.
+fn parse(datagram: &[u8]) -> Option<(DTLSRecord, u16, ClientHello, &[u8])> {
     let (_, record) = DTLSRecord::parse(datagram, 0, 0).ok()?;
     if record.content_type != ContentType::Handshake || record.sequence.epoch != 0 {
         return None;
@@ -189,7 +205,7 @@ fn parse(datagram: &[u8]) -> Option<(DTLSRecord, u16, ClientHello)> {
     }
     let (rest, hello) = ClientHello::parse(body, 0).ok()?;
     rest.is_empty()
-        .then_some((record, header.message_seq, hello))
+        .then_some((record, header.message_seq, hello, body))
 }
 
 fn refuse_version(hello_record: &DTLSRecord, hello: &ClientHello) -> Vec<u8> {

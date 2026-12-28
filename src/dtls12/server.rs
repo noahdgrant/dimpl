@@ -457,11 +457,12 @@ impl State {
         let hmac_provider = server.engine.config().crypto_provider().hmac_provider;
         let retry_cookie = if needs_cookie {
             let secret = server_cookie_secret(&mut server.cookie_secret, &mut server.engine.rng)?;
+            let body = &server.defragment_buffer;
             // This server has one client, and does not know its address.
-            if verify_cookie(hmac_provider, &secret, &[], &ch) {
+            if verify_cookie(hmac_provider, &secret, &[], body, &ch.cookie) {
                 None
             } else {
-                Some(compute_cookie(hmac_provider, &secret, &[], &ch)?)
+                Some(compute_cookie(hmac_provider, &secret, &[], body)?)
             }
         } else {
             None

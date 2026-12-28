@@ -12,7 +12,7 @@ use std::time::Instant;
 use dimpl::{Config, Dtls, HelloVerdict, Output, PskResolver, verify_client_hello};
 use libfuzzer_sys::fuzz_target;
 
-const SECRETS: [&[u8]; 2] = [&[1; 32], &[2; 32]];
+const SECRETS: [[u8; 32]; 2] = [[1; 32], [2; 32]];
 const ADDRESS: &[u8] = b"192.0.2.1:7";
 const OTHER_ADDRESS: &[u8] = b"192.0.2.1:8";
 
