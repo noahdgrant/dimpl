@@ -2541,13 +2541,8 @@ impl RecordHandler for Engine {
         if record.record().content_type == ContentType::Alert {
             let fragment = record.record().fragment(record.buffer());
             if let [level, description, ..] = *fragment {
-                let record_len = record.buffer().len();
-                self.alerts.push(ReceivedAlert::new(
-                    level,
-                    description,
-                    epoch != 0,
-                    record_len,
-                ));
+                self.alerts
+                    .push(ReceivedAlert::new(level, description, epoch != 0));
             }
         }
 

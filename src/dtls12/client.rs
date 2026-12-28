@@ -216,6 +216,11 @@ impl Client {
         }
     }
 
+    /// The random of our hello, once there is one.
+    pub fn client_random(&self) -> Option<Random> {
+        self.random
+    }
+
     pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
         self.engine.poll_alert()
     }

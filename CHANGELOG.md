@@ -1,5 +1,12 @@
 # Unreleased
 
+  * New `verify_client_hello`: a DTLS 1.2 server checks the cookie of a client, or refuses its version, and keeps
+    nothing for it. `Dtls::handle_client_hello` starts a session with the hello, or says that there can be none
+  * New `Dtls::client_random`, by which a server knows a hello of its own that is sent back
+  * New `ConfigBuilder::max_handshake_records` and `max_handshake_bytes`: what a peer may send in a DTLS 1.2 handshake
+  * DTLS 1.2: a cookie is for all parameters that RFC 6347 names, and no longer for the random alone
+  * DTLS 1.2: a server refuses a client whose supported_versions leaves out 1.2, and one with no cipher suite
+    that dimpl knows, which it dropped without a word
   * New `ConfigBuilder::ignore_unprotected_alerts`: the handshake goes on after an alert that anyone can forge,
     which `poll_alert` still gives, so that the application decides
   * DTLS 1.2: an unprotected alert behind protected records no longer has the whole datagram dropped
@@ -9,7 +16,7 @@
   * DTLS 1.2: a raw public key is refused with handshake_failure in place of the alerts about certificates (RFC 7925)
   * New `ConfigBuilder::with_psk_server_name`: Server Name Indication for a client with only pre-shared keys
   * New `Dtls::poll_alert` and `PskClient::poll_alert`: each alert of the peer, also those that end nothing,
-    whether it was protected, and how long its record was
+    and whether it was protected
   * New `cbc` feature: `ECDHE_ECDSA_AES128_CBC_SHA256` and `PSK_AES128_CBC_SHA256` for DTLS 1.2 servers and clients
     whose config names them, with encrypt-then-MAC (RFC 7366) if both sides have it
   * DTLS 1.2: a wrong signature in the handshake is answered with an alert (decrypt_error) and closes the session

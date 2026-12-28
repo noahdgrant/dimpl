@@ -517,6 +517,20 @@ fn parse_handshakes(mut input: &[u8], mut base_offset: usize) -> Vec<HandshakeFr
     handshakes.into_iter().collect()
 }
 
+/// How many records a datagram has, up to the first that is cut short.
+pub fn count_records(mut packet: &[u8]) -> usize {
+    let mut count = 0;
+    while let Some(&[high, low]) = packet.get(DTLSRecord::LENGTH_OFFSET) {
+        let length = u16::from_be_bytes([high, low]) as usize;
+        let Some(rest) = packet.get(DTLSRecord::HEADER_LEN + length..) else {
+            break;
+        };
+        count += 1;
+        packet = rest;
+    }
+    count
+}
+
 impl fmt::Debug for Incoming {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Incoming")

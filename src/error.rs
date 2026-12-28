@@ -125,6 +125,9 @@ pub enum InvalidStateError {
     ExporterMasterSecretNotDerived,
     /// Extended master secret was negotiated, but the session hash was not captured.
     ExtendedMasterSecretSessionHashMissing,
+    /// A verified ClientHello was given to what is not a new DTLS 1.2 server, or was not taken by it
+    /// because its limits are too small.
+    ClientHelloNotTaken,
 }
 
 /// Fine-grained reason for an [`Error::CryptoError`].
@@ -903,6 +906,9 @@ impl fmt::Display for InvalidStateError {
                     f,
                     "extended master secret negotiated but session hash not captured"
                 )
+            }
+            Self::ClientHelloNotTaken => {
+                write!(f, "the verified ClientHello did not start a handshake")
             }
         }
     }

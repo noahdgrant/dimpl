@@ -97,6 +97,8 @@ pub struct Config {
     mtu: usize,
     max_queue_rx: usize,
     max_queue_rx_bytes: usize,
+    max_handshake_records: usize,
+    max_handshake_bytes: usize,
     max_queue_tx: usize,
     require_client_certificate: bool,
     use_server_cookie: bool,
@@ -122,6 +124,8 @@ impl Config {
             mtu: 1150,
             max_queue_rx: 30,
             max_queue_rx_bytes: 64 * 1024,
+            max_handshake_records: 8,
+            max_handshake_bytes: usize::MAX,
             max_queue_tx: 10,
             require_client_certificate: true,
             use_server_cookie: true,
@@ -161,6 +165,22 @@ impl Config {
     #[inline(always)]
     pub fn max_queue_rx_bytes(&self) -> usize {
         self.max_queue_rx_bytes
+    }
+
+    /// Max records in an incoming packet during a DTLS 1.2 handshake.
+    ///
+    /// See [`ConfigBuilder::max_handshake_records`].
+    #[inline(always)]
+    pub fn max_handshake_records(&self) -> usize {
+        self.max_handshake_records
+    }
+
+    /// Max bytes to read from a peer for a DTLS 1.2 handshake.
+    ///
+    /// See [`ConfigBuilder::max_handshake_bytes`].
+    #[inline(always)]
+    pub fn max_handshake_bytes(&self) -> usize {
+        self.max_handshake_bytes
     }
 
     /// Max amount of outgoing packets to buffer.
@@ -406,6 +426,8 @@ pub struct ConfigBuilder {
     mtu: usize,
     max_queue_rx: usize,
     max_queue_rx_bytes: usize,
+    max_handshake_records: usize,
+    max_handshake_bytes: usize,
     max_queue_tx: usize,
     require_client_certificate: bool,
     use_server_cookie: bool,
@@ -473,6 +495,31 @@ impl ConfigBuilder {
     /// 64 KiB.
     pub fn max_queue_rx_bytes(mut self, max_queue_rx_bytes: usize) -> Self {
         self.max_queue_rx_bytes = max_queue_rx_bytes;
+        self
+    }
+
+    /// Set how many records a packet of the peer may have during a DTLS 1.2 handshake.
+    ///
+    /// Each record takes memory and time, however small it is, and anyone can send some that is not
+    /// protected. A packet with more is dropped unread. A client with a pre-shared key sends 3 at once,
+    /// and one with a certificate or a raw public key 5, unless it splits a message.
+    ///
+    /// Never are more than 8 taken, also after the handshake. Defaults to 8.
+    pub fn max_handshake_records(mut self, max_handshake_records: usize) -> Self {
+        self.max_handshake_records = max_handshake_records;
+        self
+    }
+
+    /// Set how many bytes to read from a peer for one DTLS 1.2 handshake.
+    ///
+    /// A packet beyond it is dropped, so the handshake then ends by its
+    /// [`handshake_timeout`](Self::handshake_timeout). All packets count, also the repeated ones and
+    /// what is dropped, but not one with too many records, and not the alerts that are not protected,
+    /// which anyone can forge.
+    ///
+    /// Defaults to no limit.
+    pub fn max_handshake_bytes(mut self, max_handshake_bytes: usize) -> Self {
+        self.max_handshake_bytes = max_handshake_bytes;
         self
     }
 
@@ -907,6 +954,8 @@ impl ConfigBuilder {
             mtu: self.mtu,
             max_queue_rx: self.max_queue_rx,
             max_queue_rx_bytes: self.max_queue_rx_bytes,
+            max_handshake_records: self.max_handshake_records,
+            max_handshake_bytes: self.max_handshake_bytes,
             max_queue_tx: self.max_queue_tx,
             require_client_certificate: self.require_client_certificate,
             use_server_cookie: self.use_server_cookie,
@@ -958,6 +1007,8 @@ impl fmt::Debug for Config {
             .field("mtu", &self.mtu)
             .field("max_queue_rx", &self.max_queue_rx)
             .field("max_queue_rx_bytes", &self.max_queue_rx_bytes)
+            .field("max_handshake_records", &self.max_handshake_records)
+            .field("max_handshake_bytes", &self.max_handshake_bytes)
             .field("max_queue_tx", &self.max_queue_tx)
             .field(
                 "require_client_certificate",
@@ -987,6 +1038,8 @@ impl fmt::Debug for ConfigBuilder {
             .field("mtu", &self.mtu)
             .field("max_queue_rx", &self.max_queue_rx)
             .field("max_queue_rx_bytes", &self.max_queue_rx_bytes)
+            .field("max_handshake_records", &self.max_handshake_records)
+            .field("max_handshake_bytes", &self.max_handshake_bytes)
             .field("max_queue_tx", &self.max_queue_tx)
             .field(
                 "require_client_certificate",

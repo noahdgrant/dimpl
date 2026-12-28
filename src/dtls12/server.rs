@@ -24,6 +24,7 @@ use subtle::ConstantTimeEq;
 use crate::Instant;
 use crate::alert::ReceivedAlert;
 use crate::buffer::{Buf, ToBuf};
+use crate::client_hello::{VerifiedClientHello, compute_cookie, verify_cookie};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Client;
 use crate::dtls12::auth::{CertificateAuth, Refusal, proof_alert};
@@ -34,7 +35,7 @@ use crate::dtls12::message::PskParams;
 use crate::dtls12::message::SignatureAndHashAlgorithm;
 use crate::dtls12::message::{Body, CertificateRequest, CertificateTypeVec, Dtls12CipherSuite};
 use crate::dtls12::message::{ClientCertificateType, CompressionMethod, ContentType};
-use crate::dtls12::message::{Cookie, CurveType, DistinguishedName, ExchangeKeys, ExtensionType};
+use crate::dtls12::message::{CurveType, DistinguishedName, ExchangeKeys, ExtensionType};
 use crate::dtls12::message::{HashAlgorithm, HelloVerifyRequest, KeyExchangeAlgorithm};
 use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVersion, Random};
 use crate::dtls12::message::{SelectedTypes, ServerHello, SessionId, SignatureAlgorithm};
@@ -65,6 +66,9 @@ pub struct Server {
 
     /// Cookie secret for HMAC, drawn per-server instance
     cookie_secret: Option<[u8; 32]>,
+
+    /// Whether the handshake began with a hello whose cookie was checked before
+    has_verified_client: bool,
 
     /// Storage for extension data
     extension_data: Buf,
@@ -175,6 +179,7 @@ impl Server {
             random: None,
             session_id: None,
             cookie_secret,
+            has_verified_client: false,
             extension_data,
             negotiated_srtp_profile: None,
             client_supported_groups: None,
@@ -217,6 +222,32 @@ impl Server {
         self.state == State::Closed
             && self.local_events.is_empty()
             && !self.engine.has_pending_close_output()
+    }
+
+    /// The random of the client, once its hello was taken.
+    pub fn client_random(&self) -> Option<Random> {
+        self.client_random
+    }
+
+    /// Start with a hello whose cookie was checked before this server was made.
+    pub fn handle_client_hello(
+        &mut self,
+        hello: &VerifiedClientHello,
+        now: Instant,
+    ) -> Result<(), Error> {
+        let not_taken = Error::InvalidState(crate::InvalidStateError::ClientHelloNotTaken);
+        if self.state != State::AwaitClientHello || self.engine.has_input() {
+            return Err(not_taken);
+        }
+        self.handle_timeout(now)?;
+        self.has_verified_client = true;
+        self.engine
+            .continue_after_verify_requests(hello.message_seq(), hello.record_seq());
+        self.handle_packet(hello.record())?;
+        if self.state == State::AwaitClientHello {
+            return Err(not_taken);
+        }
+        Ok(())
     }
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
@@ -376,8 +407,7 @@ impl State {
             unreachable!()
         };
 
-        // A client with a higher version gets 1.2 (RFC 5246, appendix E.1). The numbers go down.
-        if ch.client_version.as_u16() > ProtocolVersion::DTLS1_2.as_u16() {
+        if !ch.offers_dtls12() {
             return Err(
                 Error::SecurityError(crate::SecurityError::UnsupportedClientVersion(
                     ch.client_version,
@@ -400,15 +430,18 @@ impl State {
             ch.cipher_suites.len()
         );
 
-        // Stateless cookie: require 32-byte cookie matching HMAC(secret, client_random)
+        // One that was verified before this server was made has its cookie from there.
+        let needs_cookie =
+            server.engine.config().use_server_cookie() && !server.has_verified_client;
         let client_random = ch.random;
         let hmac_provider = server.engine.config().crypto_provider().hmac_provider;
-        let retry_cookie = if server.engine.config().use_server_cookie() {
+        let retry_cookie = if needs_cookie {
             let secret = server_cookie_secret(&mut server.cookie_secret, &mut server.engine.rng)?;
-            if verify_cookie(hmac_provider, &secret, client_random, ch.cookie) {
+            // This server has one client, and does not know its address.
+            if verify_cookie(hmac_provider, &secret, &[], &ch) {
                 None
             } else {
-                Some(compute_cookie(hmac_provider, &secret, client_random)?)
+                Some(compute_cookie(hmac_provider, &secret, &[], &ch)?)
             }
         } else {
             None
@@ -1311,41 +1344,6 @@ fn server_cookie_secret(
     let secret = rng.random()?;
     *slot = Some(secret);
     Ok(secret)
-}
-
-fn compute_cookie(
-    hmac_provider: &dyn crate::crypto::HmacProvider,
-    secret: &[u8],
-    client_random: Random,
-) -> Result<Cookie, Error> {
-    // cookie = trunc_32(HMAC(secret, client_random))
-    let mut buf = Buf::new();
-    client_random.serialize(&mut buf);
-    let tag = hmac_provider
-        .hmac_sha256(secret, &buf)
-        .map_err(Error::CryptoError)?;
-    let cookie = Cookie::try_new(&tag).map_err(|_| {
-        Error::CryptoError(crate::CryptoError::OperationFailed(
-            crate::CryptoOperation::ComputeCookie,
-        ))
-    })?;
-    Ok(cookie)
-}
-
-fn verify_cookie(
-    hmac_provider: &dyn crate::crypto::HmacProvider,
-    secret: &[u8],
-    client_random: Random,
-    cookie: Cookie,
-) -> bool {
-    if cookie.len() != 32 {
-        return false;
-    }
-    match compute_cookie(hmac_provider, secret, client_random) {
-        // Use constant-time comparison to prevent timing attacks
-        Ok(expected) => expected.as_ref().ct_eq(cookie.as_ref()).into(),
-        Err(_) => false,
-    }
 }
 
 /// Pick the ECDHE group from the client's offer and the server's configured groups.

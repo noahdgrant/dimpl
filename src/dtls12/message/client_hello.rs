@@ -16,7 +16,7 @@ use super::extension::ExtensionVec;
 use super::extensions::certificate_type::parse_offered;
 use crate::Config;
 use crate::buffer::Buf;
-use crate::util::many1;
+use crate::util::{many0, many1};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClientHello {
@@ -37,6 +37,8 @@ struct ParsedExtensions {
     signature_algorithms: Option<SignatureAndHashAlgorithmVec>,
     srtp_profiles: Option<SrtpProfileVec>,
     certificate_types: OfferedTypes,
+    /// Whether DTLS 1.2 is in supported_versions, if that is there and can be read
+    has_dtls12: Option<bool>,
 }
 
 impl ClientHello {
@@ -158,8 +160,12 @@ impl ClientHello {
         let (input, cookie) = Cookie::parse(input)?;
         let (input, cipher_suites_len) = be_u16(input)?;
         let (input, input_cipher) = take(cipher_suites_len)(input)?;
+        if input_cipher.is_empty() {
+            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
+        }
+        // A client that has none of ours is told so, and not dropped as malformed.
         let (rest, cipher_suites) =
-            many1(Dtls12CipherSuite::parse, Dtls12CipherSuite::is_supported)(input_cipher)?;
+            many0(Dtls12CipherSuite::parse, Dtls12CipherSuite::is_supported)(input_cipher)?;
         if !rest.is_empty() {
             return Err(Err::Failure(Error::new(rest, ErrorKind::LengthValue)));
         }
@@ -234,6 +240,12 @@ impl ClientHello {
             let parsed_len = before_len - rest.len();
             current_offset += parsed_len;
 
+            if extension.extension_type == ExtensionType::SupportedVersions {
+                let range = &extension.extension_data_range;
+                let data = &original_input[range.start - base_offset..range.end - base_offset];
+                parsed.has_dtls12 = has_dtls12(data);
+            }
+
             // Only keep supported extension types
             if extension.extension_type.is_supported() {
                 if extensions
@@ -307,6 +319,15 @@ impl ClientHello {
         &self.parsed_extensions.certificate_types
     }
 
+    /// Whether the client has DTLS 1.2. One that offers a higher version takes 1.2 too (RFC 5246,
+    /// appendix E.1). One with DTLS 1.3 has its versions in an extension, where 1.2 may be missing
+    /// (RFC 9147, section 5.3).
+    pub fn offers_dtls12(&self) -> bool {
+        // The numbers go down.
+        self.client_version.as_u16() <= ProtocolVersion::DTLS1_2.as_u16()
+            && self.parsed_extensions.has_dtls12.unwrap_or(true)
+    }
+
     pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {
         output.extend_from_slice(&self.client_version.as_u16().to_be_bytes());
         self.random.serialize(output);
@@ -342,6 +363,15 @@ impl ClientHello {
             }
         }
     }
+}
+
+/// Whether DTLS 1.2 is in this supported_versions extension (RFC 8446, section 4.2.1). `None` if it is
+/// malformed: like the others of DTLS 1.3 it is then ignored.
+fn has_dtls12(data: &[u8]) -> Option<bool> {
+    let (length, versions) = data.split_first()?;
+    let versions = versions.get(..usize::from(*length))?;
+    let dtls12 = ProtocolVersion::DTLS1_2.as_u16().to_be_bytes();
+    Some(versions.chunks(2).any(|version| version == dtls12))
 }
 
 #[cfg(test)]

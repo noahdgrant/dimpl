@@ -77,3 +77,10 @@ path = "fuzz_targets/fuzz_cbc.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_client_hello"
+path = "fuzz_targets/fuzz_client_hello.rs"
+test = false
+doc = false
+bench = false

@@ -122,6 +122,10 @@ references into your provided buffer:
 `Dtls::poll_alert` gives the alerts of the peer, also those that end nothing. With
 `ConfigBuilder::ignore_unprotected_alerts` those that anyone can forge end no handshake.
 
+A server for many clients can look at their hellos before it makes a `Dtls`: `verify_client_hello`
+checks the cookie, or refuses the version, and keeps nothing. `Dtls::handle_client_hello` starts a
+session with a hello that has a good cookie.
+
 ## Error handling
 
 Every `Error` returned by the public API

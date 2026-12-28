@@ -8,7 +8,7 @@ use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool, TmpBuf};
 use crate::crypto::{Aad, Iv, Nonce};
 use crate::dtls12::context::{AuthMode, CryptoContext};
-use crate::dtls12::incoming::{Incoming, Record, RecordHandler};
+use crate::dtls12::incoming::{Incoming, Record, RecordHandler, count_records};
 use crate::dtls12::message::{Body, HashAlgorithm, Header, MessageType, ProtocolVersion, Sequence};
 use crate::dtls12::message::{ContentType, DTLSRecord, Dtls12CipherSuite, Handshake};
 use crate::error::bounded_error_len;
@@ -53,6 +53,10 @@ pub struct Engine {
 
     /// Counters for epoch 1 and beyond.
     sequence_epoch_n: Sequence,
+
+    /// How much of the peer has been read in the handshake, in bytes, without the alerts that anyone
+    /// can forge.
+    handshake_bytes: usize,
 
     /// Queue of incoming packets.
     queue_rx: QueueRx,
@@ -171,6 +175,7 @@ impl Engine {
             buffers_free,
             sequence_epoch_0: Sequence::new(0),
             sequence_epoch_n: Sequence::new(1),
+            handshake_bytes: 0,
             queue_rx: QueueRx::new(),
             queue_tx: QueueTx::new(),
             cipher_suite: None,
@@ -223,6 +228,21 @@ impl Engine {
         self.sequence_epoch_0.sequence_number += 1;
     }
 
+    /// Whether anything of the peer was queued or handled.
+    pub fn has_input(&self) -> bool {
+        self.peer_handshake_seq_no != 0 || !self.queue_rx.is_empty()
+    }
+
+    /// Go on where a server is that has answered the hellos before this message with
+    /// HelloVerifyRequests, and has kept nothing.
+    ///
+    /// The ServerHello has the record sequence number of the hello (RFC 6347, section 4.2.1).
+    pub fn continue_after_verify_requests(&mut self, message_seq: u16, record_seq: u64) {
+        self.peer_handshake_seq_no = message_seq;
+        self.next_handshake_seq_no = message_seq;
+        self.sequence_epoch_0.sequence_number = record_seq;
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -266,6 +286,17 @@ impl Engine {
 
     /// Queue a datagram and report whether it contains the first ClientHello fragment.
     pub fn parse_packet(&mut self, packet: &[u8]) -> Result<bool, InternalError> {
+        if !self.release_app_data {
+            if count_records(packet) > self.config.max_handshake_records() {
+                return Err(InternalError::too_many_records());
+            }
+            let handshake_bytes = self.handshake_bytes.saturating_add(packet.len());
+            if handshake_bytes > self.config.max_handshake_bytes() {
+                debug!("Discarding packet: too much for a handshake");
+                return Ok(false);
+            }
+            self.handshake_bytes = handshake_bytes;
+        }
         let incoming = Incoming::parse_packet(packet, self)?;
         if let Some(incoming) = incoming {
             // A reordered protected flight can be retransmitted once keys are ready.
@@ -1533,17 +1564,15 @@ impl RecordHandler for Engine {
             if !is_protected || self.peer_encryption_enabled {
                 let fragment = record.record().fragment(record.buffer());
                 if let [level, description, ..] = *fragment {
-                    let record_len = record.buffer().len();
-                    self.alerts.push(ReceivedAlert::new(
-                        level,
-                        description,
-                        is_protected,
-                        record_len,
-                    ));
+                    self.alerts
+                        .push(ReceivedAlert::new(level, description, is_protected));
                 }
             }
 
             if !is_protected {
+                // Or anyone could use up what the peer may send.
+                let record_len = record.buffer().len();
+                self.handshake_bytes = self.handshake_bytes.saturating_sub(record_len);
                 if self.peer_encryption_enabled || self.config.ignore_unprotected_alerts() {
                     // Epoch 0 alerts are unauthenticated. Post-handshake they are always
                     // discarded, and before it the application can want that too.

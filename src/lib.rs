@@ -115,6 +115,10 @@
 //! `Dtls::poll_alert` gives the alerts of the peer, also those that end nothing. With
 //! `ConfigBuilder::ignore_unprotected_alerts` those that anyone can forge end no handshake.
 //!
+//! A server for many clients can look at their hellos before it makes a `Dtls`: `verify_client_hello`
+//! checks the cookie, or refuses the version, and keeps nothing. `Dtls::handle_client_hello` starts a
+//! session with a hello that has a good cookie.
+//!
 //! # Error handling
 //!
 //! Every `Error` returned by the public API
@@ -344,6 +348,9 @@ pub use config::{Config, ConfigBuilder, Psk, PskResolver};
 
 mod alert;
 pub use alert::ReceivedAlert;
+
+mod client_hello;
+pub use client_hello::{HelloVerdict, VerifiedClientHello, verify_client_hello};
 
 mod credentials;
 pub use credentials::{CertificateType, Credentials, PeerRejected, PeerVerifier};
@@ -717,6 +724,19 @@ impl Dtls {
         }
     }
 
+    /// The random of the client in a DTLS 1.2 handshake: our own if we are the client.
+    ///
+    /// A client has it after the first [`handle_timeout`](Self::handle_timeout), and a server once it has
+    /// taken the client's hello. Always `None` with DTLS 1.3, and until the version is known.
+    pub fn client_random(&self) -> Option<[u8; 32]> {
+        let random = match self.inner.as_ref()? {
+            Inner::Client12(client) => client.client_random(),
+            Inner::Server12(server) => server.client_random(),
+            _ => None,
+        };
+        random.map(|random| random.bytes)
+    }
+
     /// Return true while DTLS shutdown is in progress.
     ///
     /// This becomes true after local shutdown starts, or while a received
@@ -822,6 +842,26 @@ impl Dtls {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Start the handshake of a new DTLS 1.2 server with a hello that [`verify_client_hello`] has
+    /// verified.
+    ///
+    /// There is no other HelloVerifyRequest, whatever [`ConfigBuilder::use_server_cookie`] is. Afterwards
+    /// the ServerHello is to be sent, so poll until [`Output::Timeout`].
+    ///
+    /// Fails if there can be no handshake with this client, for example without a cipher suite in common.
+    /// As after any error, there may be an alert to send. Also fails if this is not a DTLS 1.2 server, or
+    /// one that has received something before.
+    pub fn handle_client_hello(
+        &mut self,
+        hello: &VerifiedClientHello,
+        now: impl Into<Instant>,
+    ) -> Result<(), Error> {
+        match self.inner.as_mut() {
+            Some(Inner::Server12(server)) => server.handle_client_hello(hello, now.into()),
+            _ => Err(Error::InvalidState(InvalidStateError::ClientHelloNotTaken)),
         }
     }
 

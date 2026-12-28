@@ -202,24 +202,6 @@ fn an_unprotected_alert_in_a_session_is_reported_as_such_and_ends_nothing() {
 }
 
 #[test]
-fn an_alert_has_the_length_of_its_record() {
-    let mut endpoints = endpoints_with(ignoring, Instant::now());
-    // What is behind the description is a part of the record.
-    let long = plain(0, &[&[2, 40][..], &[0; 500]].concat());
-    let datagram = [plain(1, &[1, 90]), long].concat();
-    endpoints[1].handle_packet(&datagram).expect("ignore it");
-    let alerts = std::iter::from_fn(|| endpoints[1].poll_alert());
-    let lengths = alerts.map(|alert| alert.record_len());
-    assert_eq!(Vec::from_iter(lengths), [15, 515]);
-
-    connect(&mut endpoints);
-    let packet = protected(&mut endpoints[0], [1, 90]);
-    endpoints[1].handle_packet(&packet).expect("take");
-    let alert = endpoints[1].poll_alert().expect("an alert");
-    assert_eq!(alert.record_len(), packet.len());
-}
-
-#[test]
 fn a_forged_ciphertext_is_no_alert() {
     let mut endpoints = endpoints(Instant::now());
     connect(&mut endpoints);
