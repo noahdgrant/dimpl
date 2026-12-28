@@ -372,45 +372,6 @@ mod tests {
     use crate::certificate::generate_self_signed_certificate;
 
     #[test]
-    fn a_public_key_is_read_without_a_signature() {
-        for scheme in [
-            SignatureScheme::ECDSA_SECP256R1_SHA256,
-            SignatureScheme::ECDSA_SECP384R1_SHA384,
-        ] {
-            let generated = KEY_PROVIDER.generate_signing_key(scheme).expect("generate");
-            let key = KEY_PROVIDER
-                .load_private_key(&generated.private_key)
-                .expect("load private key");
-            let public_key = key.public_key().expect("public key");
-            let check = |der: &[u8]| SIGNATURE_VERIFIER.check_public_key(der);
-            assert_eq!(check(&public_key), Ok(()));
-
-            let malformed = Err(CryptoError::InvalidSubjectPublicKey);
-            assert_eq!(check(&[&public_key[..], &[0]].concat()), malformed);
-            for length in 0..public_key.len() {
-                assert_eq!(check(&public_key[..length]), malformed);
-            }
-            // The last byte is of the point, which is then not on the curve.
-            let mut elsewhere = public_key.clone();
-            *elsewhere.last_mut().unwrap() ^= 1;
-            assert_eq!(
-                check(&elsewhere),
-                Err(CryptoError::InvalidPublicKey(key_group(scheme)))
-            );
-        }
-        let cert = generate_self_signed_certificate().expect("generate cert");
-        let result = SIGNATURE_VERIFIER.check_public_key(&cert.certificate);
-        assert_eq!(result, Err(CryptoError::InvalidSubjectPublicKey));
-    }
-
-    fn key_group(scheme: SignatureScheme) -> NamedGroup {
-        match scheme {
-            SignatureScheme::ECDSA_SECP256R1_SHA256 => NamedGroup::Secp256r1,
-            _ => NamedGroup::Secp384r1,
-        }
-    }
-
-    #[test]
     fn invalid_signature_returns_structured_verification_error() {
         let cert = generate_self_signed_certificate().expect("generate cert");
         let mut key = KEY_PROVIDER

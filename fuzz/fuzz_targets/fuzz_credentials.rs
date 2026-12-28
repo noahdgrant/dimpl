@@ -126,6 +126,10 @@ impl SignatureVerifier for Gullible {
     ) -> Result<(), CryptoError> {
         Ok(())
     }
+
+    fn check_public_key(&self, _public_key: &[u8]) -> Result<(), CryptoError> {
+        Ok(())
+    }
 }
 
 struct FixedPsk(&'static [u8]);

@@ -326,7 +326,7 @@ pub trait SupportedKxGroup: CryptoSafe {
     ///
     /// The default ignores `rng` and calls
     /// [`start_exchange`](Self::start_exchange), for backends that always use
-    /// their own randomness.
+    /// their own randomness, as aws-lc-rs does.
     fn start_exchange_with_rng(
         &self,
         buf: Buf,
@@ -352,7 +352,8 @@ pub trait SignatureVerifier: CryptoSafe {
     /// Verify a signature on data using a raw public key (RFC 7250), which is a DER-encoded
     /// SubjectPublicKeyInfo.
     ///
-    /// The default refuses all, for backends that only support certificates.
+    /// The default is for backends that only support certificates: it refuses **every** key, so no
+    /// peer with a raw public key gets through a handshake.
     fn verify_signature_with_public_key(
         &self,
         _public_key: &[u8],
@@ -369,10 +370,11 @@ pub trait SignatureVerifier: CryptoSafe {
     ///
     /// So an application can refuse a key when it is configured, and not only in a handshake.
     ///
-    /// The default refuses all, for backends that only support certificates.
-    fn check_public_key(&self, _public_key: &[u8]) -> Result<(), CryptoError> {
-        Err(CryptoError::UnsupportedPublicKeyAlgorithm)
-    }
+    /// There is no default, as a backend that has
+    /// [`verify_signature_with_public_key`](Self::verify_signature_with_public_key) must have this too.
+    /// One that has not refuses all here, with
+    /// [`UnsupportedPublicKeyAlgorithm`](CryptoError::UnsupportedPublicKeyAlgorithm).
+    fn check_public_key(&self, public_key: &[u8]) -> Result<(), CryptoError>;
 }
 
 /// Allow-list of supported (signature, hash, curve) combinations for

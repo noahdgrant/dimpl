@@ -4,11 +4,11 @@ use core::str;
 
 use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
 use aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1_SIGNING;
-use aws_lc_rs::signature::KeyPair;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA384_ASN1};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, UnparsedPublicKey};
 use aws_lc_rs::signature::{ECDSA_P384_SHA256_ASN1, ECDSA_P384_SHA384_ASN1};
 use aws_lc_rs::signature::{EcdsaKeyPair, EcdsaSigningAlgorithm, EcdsaVerificationAlgorithm};
+use aws_lc_rs::signature::{KeyPair, ParsedPublicKey};
 use der::{Decode, Encode};
 use spki::{ObjectIdentifier, SubjectPublicKeyInfoOwned};
 use x509_cert::Certificate as X509Certificate;
@@ -239,19 +239,24 @@ impl SignatureVerifier for AwsLcSignatureVerifier {
             .map_err(|_| CryptoError::InvalidSubjectPublicKey)?;
         verify_with_key(&spki, data, signature, hash_alg, sig_alg)
     }
+
+    fn check_public_key(&self, public_key: &[u8]) -> Result<(), CryptoError> {
+        let spki = SubjectPublicKeyInfoOwned::from_der(public_key)
+            .map_err(|_| CryptoError::InvalidSubjectPublicKey)?;
+        let (group, point) = read_key(&spki)?;
+        // Which hash goes with the curve makes no difference to the key.
+        let algorithm: &EcdsaVerificationAlgorithm = match group {
+            NamedGroup::Secp256r1 => &ECDSA_P256_SHA256_ASN1,
+            _ => &ECDSA_P384_SHA384_ASN1,
+        };
+        ParsedPublicKey::new(algorithm, point)
+            .map(drop)
+            .map_err(|_| CryptoError::InvalidPublicKey(group))
+    }
 }
 
-fn verify_with_key(
-    spki: &SubjectPublicKeyInfoOwned,
-    data: &[u8],
-    signature: &[u8],
-    hash_alg: HashAlgorithm,
-    sig_alg: SignatureAlgorithm,
-) -> Result<(), CryptoError> {
-    if sig_alg != SignatureAlgorithm::ECDSA {
-        return Err(CryptoError::UnsupportedSignatureAlgorithm(sig_alg));
-    }
-
+/// The curve of a public key, P-256 or P-384, and its point, which may still not be on the curve.
+fn read_key(spki: &SubjectPublicKeyInfoOwned) -> Result<(NamedGroup, &[u8]), CryptoError> {
     const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 
     if spki.algorithm.oid != OID_EC_PUBLIC_KEY {
@@ -277,6 +282,26 @@ fn verify_with_key(
         _ => return Err(CryptoError::UnsupportedEcCurve),
     };
 
+    // aws-lc-rs also takes another SubjectPublicKeyInfo in the place of the point (RFC 5480,
+    // section 2.2), which is compressed (2 or 3) or not (4).
+    if !matches!(pubkey_bytes.first(), Some(2..=4)) {
+        return Err(CryptoError::InvalidPublicKey(group));
+    }
+    Ok((group, pubkey_bytes))
+}
+
+fn verify_with_key(
+    spki: &SubjectPublicKeyInfoOwned,
+    data: &[u8],
+    signature: &[u8],
+    hash_alg: HashAlgorithm,
+    sig_alg: SignatureAlgorithm,
+) -> Result<(), CryptoError> {
+    if sig_alg != SignatureAlgorithm::ECDSA {
+        return Err(CryptoError::UnsupportedSignatureAlgorithm(sig_alg));
+    }
+
+    let (group, pubkey_bytes) = read_key(spki)?;
     check_verify_scheme(sig_alg, hash_alg, group)?;
 
     let algorithm: &EcdsaVerificationAlgorithm = match (group, hash_alg) {

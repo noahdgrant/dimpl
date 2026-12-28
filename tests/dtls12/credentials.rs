@@ -131,6 +131,10 @@ impl SignatureVerifier for Gullible {
     ) -> Result<(), CryptoError> {
         Ok(())
     }
+
+    fn check_public_key(&self, _public_key: &[u8]) -> Result<(), CryptoError> {
+        Ok(())
+    }
 }
 
 /// An endpoint that shows a public key that is not its own. Without its own check of the
@@ -690,6 +694,33 @@ fn without_a_pre_shared_key_a_forged_finished_gets_no_alert() {
         for packet in drain_outputs(&mut server).packets {
             assert_ne!(packet[0], 21);
         }
+    }
+}
+
+/// Its verifier has said yes by then, but the Finished of the server is not the right one.
+#[test]
+fn a_client_does_not_name_a_server_that_has_not_proved_who_it_is() {
+    let (own, peer) = (Identity::new(), Identity::new());
+    for shown in [RawPublicKey, X509] {
+        let (credentials, known) = own.credentials(&[shown], &peer);
+        let mut client = endpoint(credentials, true);
+        let mut server = endpoint(peer.credentials(&[shown], &own).0, false);
+        let mut forged = 0;
+        let outcome = tampered_handshake(&mut client, &mut server, |from_server, packet| {
+            let mut at = 0;
+            while from_server && at < packet.len() {
+                let length = usize::from(u16::from_be_bytes([packet[at + 11], packet[at + 12]]));
+                if packet[at + 3..at + 5] == [0, 1] {
+                    packet[at + 12 + length] ^= 1;
+                    forged += 1;
+                }
+                at += 13 + length;
+            }
+        });
+        assert_eq!(forged, 1);
+        assert!(outcome.server.connected && !outcome.client.connected);
+        assert_eq!(known.asked.lock().unwrap().len(), 1);
+        assert_eq!(client.peer_name(), None);
     }
 }
 
