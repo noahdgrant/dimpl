@@ -8,8 +8,8 @@
   * DTLS 1.2: a server takes a client that offers a higher version than 1.2, and answers with 1.2
   * DTLS 1.2: a raw public key is refused with handshake_failure in place of the alerts about certificates (RFC 7925)
   * New `ConfigBuilder::with_psk_server_name`: Server Name Indication for a client with only pre-shared keys
-  * New `Dtls::poll_alert` and `PskClient::poll_alert`: each alert of the peer, also those that end nothing, and
-    whether it was protected
+  * New `Dtls::poll_alert` and `PskClient::poll_alert`: each alert of the peer, also those that end nothing,
+    whether it was protected, and how long its record was
   * New `cbc` feature: `ECDHE_ECDSA_AES128_CBC_SHA256` and `PSK_AES128_CBC_SHA256` for DTLS 1.2 servers and clients
     whose config names them, with encrypt-then-MAC (RFC 7366) if both sides have it
   * DTLS 1.2: a wrong signature in the handshake is answered with an alert (decrypt_error) and closes the session

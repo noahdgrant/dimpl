@@ -1533,8 +1533,13 @@ impl RecordHandler for Engine {
             if !is_protected || self.peer_encryption_enabled {
                 let fragment = record.record().fragment(record.buffer());
                 if let [level, description, ..] = *fragment {
-                    self.alerts
-                        .push(ReceivedAlert::new(level, description, is_protected));
+                    let record_len = record.buffer().len();
+                    self.alerts.push(ReceivedAlert::new(
+                        level,
+                        description,
+                        is_protected,
+                        record_len,
+                    ));
                 }
             }
 

@@ -12,14 +12,16 @@ pub struct ReceivedAlert {
     level: u8,
     description: u8,
     is_protected: bool,
+    record_len: usize,
 }
 
 impl ReceivedAlert {
-    pub(crate) fn new(level: u8, description: u8, is_protected: bool) -> Self {
+    pub(crate) fn new(level: u8, description: u8, is_protected: bool, record_len: usize) -> Self {
         ReceivedAlert {
             level,
             description,
             is_protected,
+            record_len,
         }
     }
 
@@ -40,6 +42,14 @@ impl ReceivedAlert {
     /// Anyone who can send to this endpoint can forge one that is not protected.
     pub fn is_protected(&self) -> bool {
         self.is_protected
+    }
+
+    /// How many bytes its record took in the datagram, with the header.
+    ///
+    /// So an application that limits what a peer may send in a handshake can leave out the alerts
+    /// that anyone can forge.
+    pub fn record_len(&self) -> usize {
+        self.record_len
     }
 }
 
@@ -76,7 +86,7 @@ mod tests {
     fn queue_of(alerts: impl IntoIterator<Item = (u8, bool)>) -> Vec<u8> {
         let mut queue = AlertQueue::default();
         for (description, is_protected) in alerts {
-            queue.push(ReceivedAlert::new(1, description, is_protected));
+            queue.push(ReceivedAlert::new(1, description, is_protected, 15));
         }
         std::iter::from_fn(|| queue.pop())
             .map(|alert| alert.description())
