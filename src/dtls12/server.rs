@@ -94,6 +94,12 @@ pub struct Server {
     /// Client certificates, or its raw public key
     client_certificates: Vec<Buf>,
 
+    /// What the verifier calls the client
+    peer_name: Option<String>,
+
+    /// The identity of the client's pre-shared key, if there is a key for it
+    psk_identity: Option<Vec<u8>>,
+
     /// Buffer for defragmenting handshakes
     defragment_buffer: Buf,
 
@@ -188,6 +194,8 @@ impl Server {
             server_name: None,
             certificate_types: SelectedTypes::default(),
             client_certificates: Vec::with_capacity(3),
+            peer_name: None,
+            psk_identity: None,
             defragment_buffer,
             captured_session_hash: None,
             psk_valid: None,
@@ -222,6 +230,18 @@ impl Server {
         self.state == State::Closed
             && self.local_events.is_empty()
             && !self.engine.has_pending_close_output()
+    }
+
+    /// What the verifier calls the peer, once the peer has proved who it is.
+    pub fn peer_name(&self) -> Option<&str> {
+        let name = self.peer_name.as_deref();
+        name.filter(|_| self.engine.is_established())
+    }
+
+    /// The identity of the client's pre-shared key, once the client has proved that it has the key.
+    pub fn peer_psk_identity(&self) -> Option<&[u8]> {
+        let identity = self.psk_identity.as_deref();
+        identity.filter(|_| self.engine.is_established())
     }
 
     /// The random of the client, once its hello was taken.
@@ -877,8 +897,9 @@ impl State {
                 crate::CryptoError::NoPrivateKeyConfigured,
             ))?;
             let has_verifier = auth.has_verifier();
-            if let Err(refusal) = auth.verify_peer(&server.client_certificates) {
-                return refuse(server, refusal.alert, refusal.error);
+            match auth.verify_peer(&server.client_certificates) {
+                Ok(name) => server.peer_name = name,
+                Err(refusal) => return refuse(server, refusal.alert, refusal.error),
             }
 
             // Without a verifier, the application gets the certificate at once.
@@ -954,6 +975,8 @@ impl State {
                     .into());
                 }
             }
+            // The session keeps the identity, and so not also the message that it came in.
+            server.defragment_buffer = Buf::new();
         } else {
             // Extract client's public key range before dropping handshake
             let public_key_range = match &ckx.exchange_keys {
@@ -1613,6 +1636,7 @@ fn resolve_psk(server: &mut Server, identity_range: Range<usize>) -> Result<Vec<
     server.psk_valid = Some(resolved.is_some());
 
     if let Some(psk) = resolved {
+        server.psk_identity = Some(identity.to_vec());
         return Ok(psk);
     }
     let dummy: [u8; DUMMY_PSK_LEN] = server.engine.rng.random()?;

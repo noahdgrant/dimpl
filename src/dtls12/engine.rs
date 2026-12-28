@@ -1226,6 +1226,11 @@ impl Engine {
         self.release_app_data = true;
     }
 
+    /// Whether the handshake was completed, so the peer is who it says.
+    pub fn is_established(&self) -> bool {
+        self.release_app_data
+    }
+
     /// Take the oldest alert of the peer that nobody has taken.
     pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
         self.alerts.pop()

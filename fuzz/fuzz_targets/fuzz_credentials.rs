@@ -79,10 +79,10 @@ impl Trust {
         })
     }
 
-    fn decide(&self, is_known: bool) -> Result<(), PeerRejected> {
+    fn decide(&self, is_known: bool) -> Result<Option<String>, PeerRejected> {
         self.asked.fetch_add(1, Ordering::Relaxed);
         if self.all || is_known {
-            return Ok(());
+            return Ok(None);
         }
         self.refused.store(true, Ordering::Relaxed);
         Err(PeerRejected::CertificateUnknown)
@@ -90,11 +90,11 @@ impl Trust {
 }
 
 impl PeerVerifier for Trust {
-    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
         self.decide(public_key == self.known.public_key)
     }
 
-    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
+    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
         assert!((1..=32).contains(&chain.len()));
         self.decide(chain[0] == self.known.certificate.certificate)
     }

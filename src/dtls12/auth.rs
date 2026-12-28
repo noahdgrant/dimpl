@@ -1,6 +1,7 @@
 //! The certificates and raw public keys of a DTLS 1.2 session: ours, and what we take of the peer.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -275,7 +276,9 @@ impl CertificateAuth {
 
     /// Ask the verifier about what the peer sent. An application without one looks at the
     /// certificate itself, and gets no raw public key, as those are not accepted then.
-    pub fn verify_peer(&self, chain: &[Buf]) -> Result<(), Refusal> {
+    ///
+    /// Gives the name that the verifier has for the peer.
+    pub fn verify_peer(&self, chain: &[Buf]) -> Result<Option<String>, Refusal> {
         let verified = match (&self.verifier, self.peer_type, chain) {
             (_, None, _) | (_, _, []) => Err(PeerRejected::CertificateUnknown),
             (Some(verifier), Some(CertificateType::RawPublicKey), [public_key]) => {
@@ -285,7 +288,7 @@ impl CertificateAuth {
                 let chain: Vec<&[u8]> = chain.iter().map(|der| &der[..]).collect();
                 verifier.verify_certificate(&chain)
             }
-            (None, Some(CertificateType::X509), _) => Ok(()),
+            (None, Some(CertificateType::X509), _) => Ok(None),
             (_, Some(CertificateType::RawPublicKey), _) => Err(PeerRejected::BadCertificate),
         };
         verified.map_err(|rejected| Refusal {

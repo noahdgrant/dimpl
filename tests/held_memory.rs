@@ -91,12 +91,12 @@ impl PskResolver for FixedPsk {
 struct TrustAll;
 
 impl PeerVerifier for TrustAll {
-    fn verify_raw_public_key(&self, _public_key: &[u8]) -> Result<(), PeerRejected> {
-        Ok(())
+    fn verify_raw_public_key(&self, _public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
+        Ok(None)
     }
 
-    fn verify_certificate(&self, _chain: &[&[u8]]) -> Result<(), PeerRejected> {
-        Ok(())
+    fn verify_certificate(&self, _chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
+        Ok(None)
     }
 }
 

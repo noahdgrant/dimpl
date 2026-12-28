@@ -33,18 +33,20 @@ pub struct Known {
 }
 
 impl PeerVerifier for Known {
-    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
         let asked = (RawPublicKey, vec![public_key.to_vec()]);
         self.asked.lock().unwrap().push(asked);
         let known = self.keys.iter().any(|key| key == public_key);
-        known.then_some(()).ok_or(PeerRejected::CertificateUnknown)
+        let name = known.then(|| Some("key".into()));
+        name.ok_or(PeerRejected::CertificateUnknown)
     }
 
-    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<(), PeerRejected> {
+    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
         let asked = (X509, chain.iter().map(|der| der.to_vec()).collect());
         self.asked.lock().unwrap().push(asked);
         let known = self.certificates.iter().any(|der| der == chain[0]);
-        known.then_some(()).ok_or(PeerRejected::UnknownCa)
+        let name = known.then(|| Some("certificate".into()));
+        name.ok_or(PeerRejected::UnknownCa)
     }
 }
 
@@ -298,6 +300,14 @@ fn the_types_are_the_first_of_the_client_that_the_server_has() {
             };
             assert_eq!(outputs.peer_raw_public_key, key, "{what}");
             assert_eq!(outputs.peer_cert, certificate, "{what}");
+        }
+        let name = match chosen {
+            RawPublicKey => "key",
+            _ => "certificate",
+        };
+        for end in [&client_end, &server_end] {
+            assert_eq!(end.peer_name(), Some(name), "{what}");
+            assert_eq!(end.peer_psk_identity(), None, "{what}");
         }
     }
 }
@@ -672,6 +682,8 @@ fn without_a_pre_shared_key_a_forged_finished_gets_no_alert() {
         });
         assert_eq!(forged, 1);
         assert!(!outcome.server.connected);
+        // It has only said who it is.
+        assert_eq!(server.peer_name(), None);
         assert_eq!(outcome.server_error, None);
         let later = Instant::now() + Duration::from_millis(200);
         server.handle_timeout(later).unwrap();
@@ -707,11 +719,15 @@ fn a_server_takes_pre_shared_keys_beside_raw_public_keys() {
     let outcome = handshake(&mut client_end, &mut with_psk);
     assert!(outcome.is_connected(), "{outcome:?}");
     assert!(known.asked.lock().unwrap().is_empty());
+    assert_eq!(with_psk.peer_psk_identity(), Some(&b"device"[..]));
+    assert_eq!(with_psk.peer_name(), None);
+    assert_eq!(client_end.peer_psk_identity(), None);
     assert_data_passes(&mut client_end, &mut with_psk);
 
     let (mut with_psk, _) = server_end();
     let outcome = handshake(&mut psk_client(b"another"), &mut with_psk);
     assert!(outcome.nobody_connected(), "{outcome:?}");
+    assert_eq!(with_psk.peer_psk_identity(), None);
 
     // A client whose types do not match can still use its pre-shared key
     let (mut with_psk, _) = server_end();
@@ -747,8 +763,8 @@ fn a_certificate_only_server_takes_no_pre_shared_key() {
 struct TrustAll;
 
 impl PeerVerifier for TrustAll {
-    fn verify_raw_public_key(&self, _public_key: &[u8]) -> Result<(), PeerRejected> {
-        Ok(())
+    fn verify_raw_public_key(&self, _public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
+        Ok(None)
     }
 }
 

@@ -724,6 +724,28 @@ impl Dtls {
         }
     }
 
+    /// The name that the [`PeerVerifier`] gave the peer, of a DTLS 1.2 session with [`Credentials`].
+    ///
+    /// It is there from [`Output::Connected`] on, when the peer has proved who it is.
+    pub fn peer_name(&self) -> Option<&str> {
+        match self.inner.as_ref()? {
+            Inner::Client12(client) => client.peer_name(),
+            Inner::Server12(server) => server.peer_name(),
+            _ => None,
+        }
+    }
+
+    /// The identity of the pre-shared key that the client of a DTLS 1.2 server has.
+    ///
+    /// It is there from [`Output::Connected`] on, when the client has proved that it has the key.
+    /// `None` for a client that has shown a certificate or a raw public key, and if we are the client.
+    pub fn peer_psk_identity(&self) -> Option<&[u8]> {
+        match self.inner.as_ref()? {
+            Inner::Server12(server) => server.peer_psk_identity(),
+            _ => None,
+        }
+    }
+
     /// The random of the client in a DTLS 1.2 handshake: our own if we are the client.
     ///
     /// A client has it after the first [`handle_timeout`](Self::handle_timeout), and a server once it has

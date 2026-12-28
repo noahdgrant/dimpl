@@ -14,6 +14,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use arrayvec::ArrayVec;
@@ -82,6 +83,9 @@ pub struct Client {
     /// Whether the server asked for a certificate, so that we send a Certificate message
     certificate_requested: bool,
 
+    /// What the verifier calls the server.
+    peer_name: Option<String>,
+
     /// Whether we send a CertificateVerify: we have what the server asked for
     certificate_verify: bool,
 
@@ -131,6 +135,7 @@ impl Client {
             server_random: None,
             certificate_types: SelectedTypes::default(),
             server_certificates: Vec::with_capacity(3),
+            peer_name: None,
             defragment_buffer,
             certificate_requested: false,
             certificate_verify: false,
@@ -177,6 +182,7 @@ impl Client {
             server_random: None,
             certificate_types: SelectedTypes::default(),
             server_certificates: Vec::with_capacity(3),
+            peer_name: None,
             defragment_buffer,
             certificate_requested: false,
             certificate_verify: false,
@@ -214,6 +220,12 @@ impl Client {
             Ok(()) => Ok(()),
             Err(e) => e.into_public_error().map_or(Ok(()), Err),
         }
+    }
+
+    /// What the verifier calls the peer, once the peer has proved who it is.
+    pub fn peer_name(&self) -> Option<&str> {
+        let name = self.peer_name.as_deref();
+        name.filter(|_| self.engine.is_established())
     }
 
     /// The random of our hello, once there is one.
@@ -677,8 +689,9 @@ impl State {
         let auth = auth.ok_or(Error::CryptoError(
             crate::CryptoError::NoPrivateKeyConfigured,
         ))?;
-        if let Err(refusal) = auth.verify_peer(&client.server_certificates) {
-            return refuse(client, refusal.alert, refusal.error);
+        match auth.verify_peer(&client.server_certificates) {
+            Ok(name) => client.peer_name = name,
+            Err(refusal) => return refuse(client, refusal.alert, refusal.error),
         }
 
         Ok(Self::AwaitServerKeyExchange)

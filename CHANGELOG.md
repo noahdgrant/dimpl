@@ -7,6 +7,8 @@
   * DTLS 1.2: a cookie is for all parameters that RFC 6347 names, and no longer for the random alone
   * DTLS 1.2: a server refuses a client whose supported_versions leaves out 1.2, and one with no cipher suite
     that dimpl knows, which it dropped without a word
+  * New `Dtls::peer_psk_identity`: the identity of the pre-shared key that a client has proved to have
+  * New `Dtls::peer_name`: `PeerVerifier` can give the name of a peer with its yes (breaking)
   * New `ConfigBuilder::ignore_unprotected_alerts`: the handshake goes on after an alert that anyone can forge,
     which `poll_alert` still gives, so that the application decides
   * DTLS 1.2: an unprotected alert behind protected records no longer has the whole datagram dropped

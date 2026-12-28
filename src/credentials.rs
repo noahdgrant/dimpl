@@ -37,9 +37,9 @@ pub(crate) const MAX_TYPES: usize = 2;
 /// struct Pinned(Vec<u8>);
 ///
 /// impl PeerVerifier for Pinned {
-///     fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<(), PeerRejected> {
+///     fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
 ///         if public_key == self.0 {
-///             Ok(())
+///             Ok(None)
 ///         } else {
 ///             Err(PeerRejected::CertificateUnknown)
 ///         }
@@ -90,13 +90,17 @@ pub enum CertificateType {
 
 /// Decides whether to trust a peer. The default trusts none.
 ///
+/// `Ok` can have a name that the application knows the peer by, which
+/// [`Dtls::peer_name`](crate::Dtls::peer_name) then gives. So what decides on the peer need not be
+/// asked again who it is.
+///
 /// It is called during the handshake, before the peer has proved that it has the private key. So
 /// `Ok` is not yet a peer that is connected: that is [`Output::Connected`](crate::Output::Connected).
 pub trait PeerVerifier: Send + Sync + UnwindSafe + RefUnwindSafe {
     /// Whether to trust a raw public key, which is a SubjectPublicKeyInfo in DER.
     ///
     /// Compare all of it with the key that is known for the peer.
-    fn verify_raw_public_key(&self, _public_key: &[u8]) -> Result<(), PeerRejected> {
+    fn verify_raw_public_key(&self, _public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
         Err(PeerRejected::CertificateUnknown)
     }
 
@@ -106,7 +110,7 @@ pub trait PeerVerifier: Send + Sync + UnwindSafe + RefUnwindSafe {
     /// not looked at any of them. That each is signed by the next, the time, the names and the
     /// usages are for this function to check. The peer's certificate can also be compared with
     /// one that is known.
-    fn verify_certificate(&self, _chain: &[&[u8]]) -> Result<(), PeerRejected> {
+    fn verify_certificate(&self, _chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
         Err(PeerRejected::UnknownCa)
     }
 }

@@ -310,6 +310,7 @@ fn an_unknown_identity_and_a_wrong_key_get_the_same_alert_at_the_same_time() {
             server.handle_packet(&flight).unwrap();
             let output = drain_outputs(&mut server);
             assert!(!output.connected && output.packets.is_empty());
+            assert_eq!(server.peer_psk_identity(), None);
             let due = start + REFUSAL_DELAY;
             assert_eq!(output.timeout, Some(due));
             server
