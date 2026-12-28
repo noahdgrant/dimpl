@@ -6,6 +6,7 @@ use super::queue::{QueueRx, QueueTx};
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool, TmpBuf};
+use crate::client_hello::refuse_version;
 use crate::crypto::{Aad, Iv, Nonce};
 use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::incoming::{Incoming, Record, RecordHandler, count_records};
@@ -1281,6 +1282,15 @@ impl Engine {
             body.push(2); // fatal
             body.push(description);
         })
+    }
+
+    /// The same for a client that does not have DTLS 1.2, but this version.
+    pub fn abort_with_version(&mut self, version: ProtocolVersion) {
+        self.abort();
+        let alert = refuse_version(version, self.sequence_epoch_0);
+        let mut datagram = self.buffers_free.pop();
+        datagram.extend_from_slice(&alert);
+        self.queue_tx.push_back(datagram);
     }
 
     /// Take a buffer that is given back soon with [`Self::push_buffer`].

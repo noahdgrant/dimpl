@@ -24,7 +24,7 @@ use subtle::ConstantTimeEq;
 use crate::Instant;
 use crate::alert::ReceivedAlert;
 use crate::buffer::{Buf, ToBuf};
-use crate::client_hello::{VerifiedClientHello, compute_cookie, verify_cookie};
+use crate::client_hello::{HANDSHAKE_FAILURE, VerifiedClientHello, compute_cookie, verify_cookie};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Client;
 use crate::dtls12::auth::{CertificateAuth, Refusal, proof_alert};
@@ -427,13 +427,11 @@ impl State {
             unreachable!()
         };
 
-        if !ch.offers_dtls12() {
-            return Err(
-                Error::SecurityError(crate::SecurityError::UnsupportedClientVersion(
-                    ch.client_version,
-                ))
-                .into(),
-            );
+        if let Some(version) = ch.version_without_dtls12() {
+            server.state = State::Closed;
+            server.engine.abort_with_version(version);
+            let error = crate::SecurityError::UnsupportedClientVersion(version);
+            return Err(Error::SecurityError(error).into());
         }
 
         // Enforce Null compression only (client must offer it)
@@ -532,10 +530,9 @@ impl State {
             if let Some(Err(refusal)) = certificate_types {
                 return refuse(server, refusal.alert, refusal.error);
             }
-            return Err((Error::SecurityError(
-                crate::SecurityError::NoMutuallyAcceptableCipherSuite,
-            ))
-            .into());
+            // RFC 5246, section 7.4.1.3.
+            let error = crate::SecurityError::NoMutuallyAcceptableCipherSuite;
+            return refuse(server, HANDSHAKE_FAILURE, error);
         };
 
         // The answers of RFC 7250 only belong in a hello that comes before a certificate or key.

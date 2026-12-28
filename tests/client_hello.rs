@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use dimpl::crypto::Dtls12CipherSuite;
 use dimpl::{Config, ConfigBuilder, Dtls, Error, HelloVerdict, InvalidStateError};
-use dimpl::{Output, PskResolver, VerifiedClientHello, verify_client_hello};
+use dimpl::{Output, ProtocolVersion, PskResolver, SecurityError};
+use dimpl::{VerifiedClientHello, verify_client_hello};
 
 const ADDRESS: &[u8] = b"192.0.2.1:7";
 const SECRET: [u8; 32] = [1; 32];
@@ -16,7 +17,9 @@ const VERSION: usize = 13 + 12;
 const RANDOM: usize = VERSION + 2;
 const SESSION_ID: usize = RANDOM + 32;
 const COOKIE: usize = SESSION_ID + 1;
+/// What each refusal has: its length, and the alert.
 const PROTOCOL_VERSION: [u8; 4] = [0, 2, 2, 70];
+const HANDSHAKE_FAILURE: [u8; 4] = [0, 2, 2, 40];
 const SERVER_NAME: u16 = 0;
 const SUPPORTED_VERSIONS: u16 = 43;
 
@@ -69,7 +72,7 @@ fn verify_with(secrets: &[[u8; 32]], address: &[u8], datagram: &[u8]) -> HelloVe
     // The checks of a provider take their time.
     static CONFIG: LazyLock<Config> = LazyLock::new(Config::default);
     let verdict = verify_client_hello(CONFIG.crypto_provider(), secrets, address, datagram);
-    if let HelloVerdict::SendCookie(answer) | HelloVerdict::RefuseVersion(answer) = &verdict {
+    if let HelloVerdict::SendCookie(answer) | HelloVerdict::Refuse(answer) = &verdict {
         assert!(answer.len() <= datagram.len());
     }
     verdict
@@ -95,6 +98,13 @@ fn verified(verdict: HelloVerdict) -> VerifiedClientHello {
 
 fn is_ignored(datagram: &[u8]) -> bool {
     matches!(verify(datagram), HelloVerdict::Ignore)
+}
+
+fn refusal(verdict: HelloVerdict) -> Vec<u8> {
+    match verdict {
+        HelloVerdict::Refuse(alert) => alert,
+        verdict => panic!("not refused: {verdict:?}"),
+    }
 }
 
 /// The hello of a new client, without a cookie and with it.
@@ -319,19 +329,18 @@ fn a_client_may_need_more_than_one_cookie() {
 #[test]
 fn a_client_without_dtls_1_2_is_told_so() {
     for hello in hellos(Instant::now()).1 {
-        let refusal = |hello: &[u8]| match verify(hello) {
-            HelloVerdict::RefuseVersion(alert) => alert,
-            verdict => panic!("not refused: {verdict:?}"),
-        };
         let mut old = hello.clone();
         old[VERSION + 1] = 0xff;
         // The record has the version of the client, and its number.
         old[10] = 9;
         let headers = [21, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 9];
-        assert_eq!(refusal(&old), [&headers[..], &PROTOCOL_VERSION].concat());
+        assert_eq!(
+            refusal(verify(&old)),
+            [&headers[..], &PROTOCOL_VERSION].concat()
+        );
 
         let only_1_3 = with_extension(&hello, SUPPORTED_VERSIONS, &[2, 0xfe, 0xfc]);
-        let alert = refusal(&only_1_3);
+        let alert = refusal(verify(&only_1_3));
         assert_eq!(alert[..3], [21, 0xfe, 0xfd]);
         assert_eq!(alert[11..], PROTOCOL_VERSION);
         // It has none of our cipher suites either.
@@ -340,16 +349,95 @@ fn a_client_without_dtls_1_2_is_told_so() {
         let suites = usize::from(u16::from_be_bytes([others[at], others[at + 1]]));
         at += 2;
         others[at..at + suites].fill(0x13);
-        assert_eq!(refusal(&others), alert);
+        assert_eq!(refusal(verify(&others)), alert);
 
         for versions in [&[4, 0xfe, 0xfc, 0xfe, 0xfd][..], &[9, 0xfe, 0xfc], &[]] {
             let hello = with_extension(&hello, SUPPORTED_VERSIONS, versions);
             assert!(!matches!(
                 verify(&hello),
-                HelloVerdict::RefuseVersion(_) | HelloVerdict::Ignore
+                HelloVerdict::Refuse(_) | HelloVerdict::Ignore
             ));
         }
     }
+}
+
+/// The same as before there is a server.
+#[test]
+fn a_server_tells_a_client_without_dtls_1_2_so() {
+    let now = Instant::now();
+    let (_, [hello, _]) = hellos(now);
+    let mut old = hello.clone();
+    old[VERSION + 1] = 0xff;
+    let only_1_3 = with_extension(&hello, SUPPORTED_VERSIONS, &[2, 0xfe, 0xfc]);
+    // Versions that nobody knows, and then 1.3 (RFC 8701).
+    let unknown_first = with_extension(
+        &hello,
+        SUPPORTED_VERSIONS,
+        &[6, 0x0a, 0x0a, 0x1a, 0x1a, 0xfe, 0xfc],
+    );
+    let unknown = with_extension(&hello, SUPPORTED_VERSIONS, &[2, 0x0a, 0x0a]);
+    let none = with_extension(&hello, SUPPORTED_VERSIONS, &[0]);
+    for (hello, version) in [
+        (old, ProtocolVersion::DTLS1_0),
+        (only_1_3, ProtocolVersion::DTLS1_3),
+        (unknown_first, ProtocolVersion::DTLS1_3),
+        (unknown, ProtocolVersion::from_u16(0x0a0a)),
+        (none, ProtocolVersion::from_u16(0)),
+    ] {
+        let mut server = new(server_config(), now);
+        let error = SecurityError::UnsupportedClientVersion(version);
+        let result = server.handle_packet(&hello);
+        assert_eq!(result, Err(Error::SecurityError(error)));
+        let alert = drain(&mut server).0;
+        assert_eq!(alert.len(), 1);
+        // It has the number of the server's first record.
+        let mut expected = refusal(verify(&hello));
+        expected[5..11].fill(0);
+        assert_eq!(alert[0], expected);
+        assert!(drain(&mut server).0.is_empty());
+    }
+}
+
+/// RFC 5246, section 7.4.1.3.
+#[test]
+fn a_client_without_a_cipher_suite_of_ours_is_told_so_once_it_is_at_its_address() {
+    let now = Instant::now();
+    let (_, [_, second]) = hellos(now);
+    let others = with_offer(&second, &[0x1301, 0x002f], &[0]);
+    // It gets a cookie first, as any other client.
+    let mut others = with_its_cookie(others);
+    others[10] = 9;
+    let alert = refusal(verify(&others));
+    let headers = [21, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 9];
+    assert_eq!(alert, [&headers[..], &HANDSHAKE_FAILURE].concat());
+    cookie_request(verify_with(&[SECRET], b"192.0.2.2:7", &others));
+
+    // The provider has this one, and the server does not. It says so with the same alert.
+    let ccm = [Dtls12CipherSuite::PSK_AES128_CCM_8];
+    let config = || server_config().dtls12_cipher_suites(&ccm);
+    let error = Error::SecurityError(SecurityError::NoMutuallyAcceptableCipherSuite);
+    let other = with_its_cookie(with_offer(&second, &[0xccac], &[0]));
+    let mut server = new(config(), now);
+    let hello = verified(verify(&other));
+    let result = server.handle_client_hello(&hello, now);
+    assert_eq!(result, Err(error.clone()));
+    let (packets, _) = drain(&mut server);
+    assert_eq!(packets.len(), 1);
+    assert_eq!(
+        (packets[0][0], &packets[0][11..]),
+        (21, &HANDSHAKE_FAILURE[..])
+    );
+
+    // So does one that has looked at no hello before.
+    let mut server = new(config().use_server_cookie(false), now);
+    others[17..19].fill(0);
+    assert_eq!(server.handle_packet(&others), Err(error));
+    let (packets, _) = drain(&mut server);
+    assert_eq!(packets.len(), 1);
+    assert_eq!(
+        (packets[0][0], &packets[0][11..]),
+        (21, &HANDSHAKE_FAILURE[..])
+    );
 }
 
 #[test]
@@ -415,21 +503,6 @@ fn no_change_of_a_hello_is_an_error_of_ours() {
 fn a_hello_that_cannot_lead_to_a_handshake_is_an_error() {
     let now = Instant::now();
     let (_, [_, second]) = hellos(now);
-    let ccm = [Dtls12CipherSuite::PSK_AES128_CCM_8];
-    let mut server = new(server_config().dtls12_cipher_suites(&ccm), now);
-    let mut without = second.clone();
-    let at = COOKIE + 1 + 32;
-    let suites = usize::from(u16::from_be_bytes([without[at], without[at + 1]]));
-    without[at + 2..at + 2 + suites].fill(0x13);
-    let request = cookie_request(verify(&without));
-    without[COOKIE + 1..COOKIE + 33].copy_from_slice(&request[28..]);
-    let hello = verified(verify(&without));
-    assert!(matches!(
-        server.handle_client_hello(&hello, now),
-        Err(Error::SecurityError(_))
-    ));
-
-    // With an alert, where there is one to send.
     let mut server = new(server_config(), now);
     let malformed_name = with_extension(&second, SERVER_NAME, &[0, 9, 0]);
     let hello = verified(verify(&malformed_name));

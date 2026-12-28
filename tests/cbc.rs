@@ -16,7 +16,8 @@ use cbc_peer::{HEADER_LEN, IV_LEN, MAC_LEN, Offer};
 use cbc_peer::{PSK_AES128_CBC_SHA256, Polled, Protection, Session};
 use cbc_peer::{accept, begin_to_accept, connect, poll, read_client_hello, records};
 use dimpl::crypto::Dtls12CipherSuite;
-use dimpl::{Config, ConfigBuilder, ConfigError, Dtls, Error, Output, PskClient, PskResolver};
+use dimpl::{Config, ConfigBuilder, ConfigError, Dtls, Error, HelloVerdict, Output, PskClient};
+use dimpl::{PskResolver, verify_client_hello};
 use openssl::ssl::SslOptions;
 use ossl_helper::{DtlsEvent, NO_ENCRYPT_THEN_MAC, OsslDtlsImpl};
 
@@ -580,6 +581,23 @@ fn a_psk_client_can_have_them() {
     };
     let hello = read_client_hello(&packet[HEADER_LEN + 12..]);
     assert_eq!(hello.suites, [PSK_CBC.as_u16()]);
+}
+
+#[test]
+fn a_client_with_nothing_else_is_verified() {
+    let now = Instant::now();
+    let mut client = psk_client_at(now, builder(&[PSK_CBC]));
+    let provider = Config::default().crypto_provider().clone();
+    let mut verify = || {
+        let hello = poll(&mut client).packets.remove(0);
+        let verdict = verify_client_hello(&provider, &[[7; 32]], b"192.0.2.1:7", &hello);
+        if let HelloVerdict::SendCookie(request) = &verdict {
+            client.handle_packet(request).expect("take the cookie");
+        }
+        verdict
+    };
+    assert!(matches!(verify(), HelloVerdict::SendCookie(_)));
+    assert!(matches!(verify(), HelloVerdict::Verified(_)));
 }
 
 /// Put `to` in the place of `from` in a hello, after its random.

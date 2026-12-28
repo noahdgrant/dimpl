@@ -9,6 +9,7 @@ use arrayvec::ArrayVec;
 use zeroize::Zeroizing;
 
 use crate::buffer::Buf;
+use crate::client_hello::HANDSHAKE_FAILURE;
 use crate::credentials::{CertificateType, CertificateTypes, Credentials, MAX_TYPES};
 use crate::credentials::{PeerRejected, PeerVerifier};
 use crate::crypto::SigningKey;
@@ -21,7 +22,6 @@ use crate::{CertificateError, Config, ConfigError, CryptoError, DtlsCertificate,
 /// Alerts of RFC 5246, section 7.2.
 const BAD_CERTIFICATE: u8 = 42;
 const UNSUPPORTED_CERTIFICATE: u8 = 43;
-const HANDSHAKE_FAILURE: u8 = 40;
 const ILLEGAL_PARAMETER: u8 = 47;
 const DECRYPT_ERROR: u8 = 51;
 const UNSUPPORTED_EXTENSION: u8 = 110;

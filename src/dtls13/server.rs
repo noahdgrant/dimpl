@@ -496,6 +496,10 @@ impl State {
 
         // Validate legacy_version
         if client_hello.legacy_version != ProtocolVersion::DTLS1_2 {
+            // The DTLS 1.2 server tells a client that has nothing we have.
+            if server.auto_mode && !server.hello_retry {
+                return Err((Error::Dtls12Fallback).into());
+            }
             return Err(Error::SecurityError(
                 crate::SecurityError::ClientHelloLegacyVersionNotDtls12,
             )

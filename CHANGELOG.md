@@ -5,8 +5,8 @@
   * New `Dtls::client_random`, by which a server knows a hello of its own that is sent back
   * New `ConfigBuilder::max_handshake_records` and `max_handshake_bytes`: what a peer may send in a DTLS 1.2 handshake
   * DTLS 1.2: a cookie is for all parameters that RFC 6347 names, and no longer for the random alone
-  * DTLS 1.2: a server refuses a client whose supported_versions leaves out 1.2, and one with no cipher suite
-    that dimpl knows, which it dropped without a word
+  * DTLS 1.2: a server tells a client without DTLS 1.2, also one whose supported_versions leaves it out, with the
+    alert protocol_version, and one without a cipher suite in common with handshake_failure (RFC 5246)
   * New `Dtls::peer_psk_identity`: the identity of the pre-shared key that a client has proved to have
   * New `Dtls::peer_name`: `PeerVerifier` can give the name of a peer with its yes (breaking)
   * New `SignatureVerifier::check_public_key` reads a raw public key without a signature

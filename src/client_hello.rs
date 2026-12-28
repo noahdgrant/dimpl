@@ -4,8 +4,8 @@ use subtle::ConstantTimeEq;
 
 use crate::buffer::Buf;
 use crate::crypto::{CryptoProvider, HmacProvider};
-use crate::dtls12::message::{Body, ClientHello, Cookie, DTLSRecord, Handshake, Header};
-use crate::dtls12::message::{HelloVerifyRequest, MessageType};
+use crate::dtls12::message::{Body, ClientHello, Cookie, DTLSRecord, Dtls12CipherSuite, Handshake};
+use crate::dtls12::message::{Header, HelloVerifyRequest, MessageType};
 use crate::types::{ContentType, ProtocolVersion, Sequence};
 use crate::{CryptoError, CryptoOperation, Error};
 
@@ -13,8 +13,9 @@ use crate::{CryptoError, CryptoOperation, Error};
 /// another when its cookie is too old, or was lost with a server that restarted.
 const MAX_VERIFY_REQUESTS: u16 = 4;
 
-/// Of RFC 5246, section 7.2.
+/// The alerts of RFC 5246, section 7.2.
 const PROTOCOL_VERSION: u8 = 70;
+pub const HANDSHAKE_FAILURE: u8 = 40;
 
 /// What a DTLS 1.2 server does with a datagram that may begin a handshake: see
 /// [`verify_client_hello`].
@@ -24,9 +25,11 @@ pub enum HelloVerdict {
     Ignore,
     /// Send this HelloVerifyRequest to the address. The client repeats its hello with the cookie in it.
     SendCookie(Vec<u8>),
-    /// Send this alert, `protocol_version`, to the address: the client does not have DTLS 1.2
-    /// (RFC 7925, section 18).
-    RefuseVersion(Vec<u8>),
+    /// Send this alert to the address, as there can be no handshake with this client. It is
+    /// `protocol_version` for one that does not have DTLS 1.2 (RFC 7925, section 18), and
+    /// `handshake_failure` for one that has none of the cipher suites of the provider and of the `cbc`
+    /// feature (RFC 5246, section 7.4.1.3). The latter is only for a client with a good cookie.
+    Refuse(Vec<u8>),
     /// The client is at this address, and [`Dtls::handle_client_hello`](crate::Dtls::handle_client_hello)
     /// can start a session with it.
     Verified(VerifiedClientHello),
@@ -97,7 +100,7 @@ impl VerifiedClientHello {
 /// let datagram = b"not DTLS";
 /// match verify_client_hello(&provider, &secrets, b"192.0.2.1:5684", datagram) {
 ///     HelloVerdict::Ignore => {}
-///     HelloVerdict::SendCookie(_answer) | HelloVerdict::RefuseVersion(_answer) => { /* send it */ }
+///     HelloVerdict::SendCookie(_answer) | HelloVerdict::Refuse(_answer) => { /* send it */ }
 ///     HelloVerdict::Verified(_hello) => { /* Dtls::handle_client_hello of a new server */ }
 /// }
 /// # }
@@ -112,8 +115,9 @@ pub fn verify_client_hello(
     let Some((record, message_seq, hello, body)) = parse(datagram) else {
         return HelloVerdict::Ignore;
     };
-    if !hello.offers_dtls12() {
-        return HelloVerdict::RefuseVersion(refuse_version(&record, &hello));
+    let sequence = record.sequence;
+    if let Some(version) = hello.version_without_dtls12() {
+        return HelloVerdict::Refuse(refuse_version(version, sequence));
     }
     let hmac = provider.hmac_provider;
     let is_good = |secret: &[u8; 32]| verify_cookie(hmac, secret, address, body, &hello.cookie);
@@ -122,10 +126,18 @@ pub fn verify_client_hello(
         if !(1..=MAX_VERIFY_REQUESTS).contains(&message_seq) {
             return HelloVerdict::Ignore;
         }
+        let is_known = |suite: Dtls12CipherSuite| {
+            let mut suites = provider.cipher_suites.iter();
+            suite.is_cbc() || suites.any(|known| known.suite() == suite)
+        };
+        if !hello.cipher_suites.iter().copied().any(is_known) {
+            let alert = refuse(ProtocolVersion::DTLS1_2, sequence, HANDSHAKE_FAILURE);
+            return HelloVerdict::Refuse(alert);
+        }
         return HelloVerdict::Verified(VerifiedClientHello {
             random: hello.random.bytes,
             message_seq,
-            record_seq: record.sequence.sequence_number,
+            record_seq: sequence.sequence_number,
             record: datagram[..record.fragment_range.end].to_vec(),
         });
     }
@@ -208,19 +220,19 @@ fn parse(datagram: &[u8]) -> Option<(DTLSRecord, u16, ClientHello, &[u8])> {
         .then_some((record, header.message_seq, hello, body))
 }
 
-fn refuse_version(hello_record: &DTLSRecord, hello: &ClientHello) -> Vec<u8> {
+/// The alert for a client that does not have DTLS 1.2, but this version.
+pub fn refuse_version(version: ProtocolVersion, sequence: Sequence) -> Vec<u8> {
     // A client with nothing later may drop a record of a version that it does not have.
-    let version = match hello.client_version {
+    let version = match version {
         ProtocolVersion::DTLS1_0 => ProtocolVersion::DTLS1_0,
         _ => ProtocolVersion::DTLS1_2,
     };
-    let sequence = hello_record.sequence;
-    record(
-        ContentType::Alert,
-        version,
-        sequence,
-        &[2, PROTOCOL_VERSION],
-    )
+    refuse(version, sequence, PROTOCOL_VERSION)
+}
+
+fn refuse(version: ProtocolVersion, sequence: Sequence, alert: u8) -> Vec<u8> {
+    const FATAL: u8 = 2;
+    record(ContentType::Alert, version, sequence, &[FATAL, alert])
 }
 
 fn request_cookie(hello_record: &DTLSRecord, message_seq: u16, cookie: Cookie) -> Vec<u8> {

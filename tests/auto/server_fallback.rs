@@ -244,6 +244,29 @@ fn auto_server_with_dtls13_client_no_cookie() {
 // Auto server + DTLS 1.2 client → fallback, then exchange application data
 // ============================================================================
 
+/// RFC 5246, section 7.2.2.
+#[test]
+fn auto_server_tells_a_client_with_only_dtls10_so() {
+    use dimpl::certificate::generate_self_signed_certificate;
+
+    let now = Instant::now();
+    let certificate = || generate_self_signed_certificate().unwrap();
+    let mut client = Dtls::new_12(default_config(), certificate(), now);
+    client.set_active(true);
+    client.handle_timeout(now).unwrap();
+    let mut hello = collect_packets(&mut client).remove(0);
+    // The version is behind the headers of the record and the message.
+    hello[13 + 12 + 1] = 0xff;
+
+    let mut server = Dtls::new_auto(default_config(), certificate(), now);
+    server.handle_timeout(now).unwrap();
+    let error = dimpl::SecurityError::UnsupportedClientVersion(ProtocolVersion::DTLS1_0);
+    let result = server.handle_packet(&hello);
+    assert_eq!(result, Err(dimpl::Error::SecurityError(error)));
+    let alert = [21, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 70];
+    assert_eq!(collect_packets(&mut server), [alert]);
+}
+
 #[test]
 fn auto_server_dtls12_fallback_application_data() {
     use dimpl::certificate::generate_self_signed_certificate;

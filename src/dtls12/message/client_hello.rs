@@ -37,8 +37,8 @@ struct ParsedExtensions {
     signature_algorithms: Option<SignatureAndHashAlgorithmVec>,
     srtp_profiles: Option<SrtpProfileVec>,
     certificate_types: OfferedTypes,
-    /// Whether DTLS 1.2 is in supported_versions, if that is there and can be read
-    has_dtls12: Option<bool>,
+    /// What supported_versions has in place of DTLS 1.2, if it leaves that out
+    other_version: Option<ProtocolVersion>,
 }
 
 impl ClientHello {
@@ -163,7 +163,7 @@ impl ClientHello {
         if input_cipher.is_empty() {
             return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
         }
-        // A client that has none of ours is told so, and not dropped as malformed.
+        // A client that has none of ours is not malformed: the server says why it refuses it.
         let (rest, cipher_suites) =
             many0(Dtls12CipherSuite::parse, Dtls12CipherSuite::is_supported)(input_cipher)?;
         if !rest.is_empty() {
@@ -243,7 +243,7 @@ impl ClientHello {
             if extension.extension_type == ExtensionType::SupportedVersions {
                 let range = &extension.extension_data_range;
                 let data = &original_input[range.start - base_offset..range.end - base_offset];
-                parsed.has_dtls12 = has_dtls12(data);
+                parsed.other_version = other_version(data);
             }
 
             // Only keep supported extension types
@@ -319,13 +319,15 @@ impl ClientHello {
         &self.parsed_extensions.certificate_types
     }
 
-    /// Whether the client has DTLS 1.2. One that offers a higher version takes 1.2 too (RFC 5246,
-    /// appendix E.1). One with DTLS 1.3 has its versions in an extension, where 1.2 may be missing
-    /// (RFC 9147, section 5.3).
-    pub fn offers_dtls12(&self) -> bool {
+    /// The version that the client offers if it does not have DTLS 1.2. One that offers a higher version
+    /// takes 1.2 too (RFC 5246, appendix E.1). One with DTLS 1.3 has its versions in an extension, where
+    /// 1.2 may be missing (RFC 9147, section 5.3).
+    pub fn version_without_dtls12(&self) -> Option<ProtocolVersion> {
         // The numbers go down.
-        self.client_version.as_u16() <= ProtocolVersion::DTLS1_2.as_u16()
-            && self.parsed_extensions.has_dtls12.unwrap_or(true)
+        if self.client_version.as_u16() > ProtocolVersion::DTLS1_2.as_u16() {
+            return Some(self.client_version);
+        }
+        self.parsed_extensions.other_version
     }
 
     pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {
@@ -365,13 +367,27 @@ impl ClientHello {
     }
 }
 
-/// Whether DTLS 1.2 is in this supported_versions extension (RFC 8446, section 4.2.1). `None` if it is
-/// malformed: like the others of DTLS 1.3 it is then ignored.
-fn has_dtls12(data: &[u8]) -> Option<bool> {
+/// The version that this supported_versions extension has (RFC 8446, section 4.2.1) if DTLS 1.2 is not
+/// in it: the first that we know, as the client likes that best, and 0 if it has none at all. `None`
+/// also if it is malformed. Like the others of DTLS 1.3 it is then ignored.
+fn other_version(data: &[u8]) -> Option<ProtocolVersion> {
     let (length, versions) = data.split_first()?;
     let versions = versions.get(..usize::from(*length))?;
-    let dtls12 = ProtocolVersion::DTLS1_2.as_u16().to_be_bytes();
-    Some(versions.chunks(2).any(|version| version == dtls12))
+    let (versions, _) = versions.as_chunks();
+    let mut versions = versions
+        .iter()
+        .map(|version| ProtocolVersion::from_u16(u16::from_be_bytes(*version)));
+    let first = versions.clone().next();
+    if versions
+        .clone()
+        .any(|version| version == ProtocolVersion::DTLS1_2)
+    {
+        return None;
+    }
+    versions
+        .find(|version| !version.is_unknown())
+        .or(first)
+        .or(Some(ProtocolVersion::from_u16(0)))
 }
 
 #[cfg(test)]

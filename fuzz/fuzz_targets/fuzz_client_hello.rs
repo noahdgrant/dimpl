@@ -128,7 +128,7 @@ fuzz_target!(|data: &[u8]| {
     assert!(!matches!(other, HelloVerdict::Verified(_)));
     match verify_client_hello(provider, &SECRETS, ADDRESS, &datagram) {
         HelloVerdict::Ignore => {}
-        HelloVerdict::SendCookie(answer) | HelloVerdict::RefuseVersion(answer) => {
+        HelloVerdict::SendCookie(answer) | HelloVerdict::Refuse(answer) => {
             assert!(answer.len() <= datagram.len());
         }
         HelloVerdict::Verified(hello) => {
